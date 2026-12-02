@@ -28,16 +28,16 @@ Herramienta ligera en **Rust** con IA local para separar automáticamente las ca
 - Drivers **Vulkan** actualizados (opcional; si no hay GPU Vulkan compatible, Whisper cambia automáticamente a CPU).
 
 ## Descargas e instalación (`Releases`)
-Las compilaciones listas para instalar se publican en el apartado **[Releases](../../releases)** de GitHub.  
-Para Linux **se recomienda instalar como Flatpak o AppImage**:
+Las compilaciones listas para instalar se publican en **[Releases](../../releases)**.  
+**La versión recomendada es Flatpak** (incluye `ffmpeg` y no depende de librerías de tu sistema):
 
-- **Linux (Flatpak — recomendado):** descarga `Utakiri-x86_64.flatpak` e instálalo con:
+- **Flatpak (recomendado):** descarga `Utakiri-x86_64.flatpak` e instálalo con:
   ```bash
   flatpak install --user Utakiri-x86_64.flatpak
   flatpak run io.github.marioalabi.Utakiri
   ```
-- **Linux (AppImage — recomendado):** descarga `Utakiri-x86_64.AppImage`, dale permisos de ejecución (`chmod +x Utakiri-x86_64.AppImage`) y ejecútalo.
-- **Linux (Fedora / `.rpm`):** descarga `Utakiri-x86_64.rpm` e instálalo con `sudo dnf install ./Utakiri-x86_64.rpm` (recomendamos usar Flatpak o AppImage salvo que prefieras paquete nativo del sistema).
+- **AppImage (distros actuales):** descarga `Utakiri-x86_64.AppImage`, dale permisos (`chmod +x Utakiri-x86_64.AppImage`) y ejecútalo.
+- **RPM (Fedora reciente):** descarga `Utakiri-x86_64.rpm` e instálalo con `sudo dnf install ./Utakiri-x86_64.rpm`.
 
 ## Compilar y empaquetar desde código fuente
 ```bash
