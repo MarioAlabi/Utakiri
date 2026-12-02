@@ -94,14 +94,20 @@ jobs:
           }
           echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
           echo "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-          Write-Host "VULKAN_SDK=$env:VULKAN_SDK"
-          if (-not (Test-Path "$env:VULKAN_SDK\Include\vulkan\vulkan.h")) {
-            throw "Missing vulkan.h under $env:VULKAN_SDK\Include"
+          $vkAbs = (Resolve-Path $env:VULKAN_SDK).Path
+          echo "VULKAN_SDK=$vkAbs" | Out-File -FilePath $env:GITHUB_ENV -Append
+          echo "CMAKE_PREFIX_PATH=$vkAbs" | Out-File -FilePath $env:GITHUB_ENV -Append
+          echo "CMAKE_INCLUDE_PATH=$vkAbs\Include" | Out-File -FilePath $env:GITHUB_ENV -Append
+          echo "CMAKE_LIBRARY_PATH=$vkAbs\Lib" | Out-File -FilePath $env:GITHUB_ENV -Append
+          echo "$vkAbs\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          Write-Host "Resolved VULKAN_SDK=$vkAbs"
+          if (-not (Test-Path "$vkAbs\Include\vulkan\vulkan.h")) {
+            throw "Missing vulkan.h under $vkAbs\Include"
           }
-          if (-not (Test-Path "$env:VULKAN_SDK\Lib\vulkan-1.lib")) {
-            throw "Missing vulkan-1.lib under $env:VULKAN_SDK\Lib"
+          if (-not (Test-Path "$vkAbs\Lib\vulkan-1.lib")) {
+            throw "Missing vulkan-1.lib under $vkAbs\Lib"
           }
-          glslc --version
+          & "$vkAbs\Bin\glslc.exe" --version
 
       - name: Run unit tests (excluding GPU probe on headless VM)
         run: cargo test -- --skip vulkan_enumeration_does_not_panic
