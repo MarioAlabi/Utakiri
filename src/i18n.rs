@@ -76,6 +76,8 @@ pub struct Strings {
     pub translate_titles: &'static str,
     pub translate_btn: &'static str,
     pub video_rotation: &'static str,
+    pub low_conf_hint: &'static str,
+    pub unidentified_hint: &'static str,
 }
 
 const ES: Strings = Strings {
@@ -153,6 +155,8 @@ const ES: Strings = Strings {
     translate_titles: "Preferir nombres en inglés/romaji (JA/KO)",
     translate_btn: "En inglés",
     video_rotation: "Rotar video",
+    low_conf_hint: "Sin coincidencia fiable (<50%). Se conservó el nombre neutro; revisa las sugerencias o usa «Buscar en navegador».",
+    unidentified_hint: "No se encontró coincidencia fiable. Edita el título manualmente o usa «Buscar en navegador».",
 };
 
 const EN: Strings = Strings {
@@ -230,6 +234,8 @@ const EN: Strings = Strings {
     translate_titles: "Prefer English/romaji titles (JA/KO)",
     translate_btn: "English",
     video_rotation: "Rotate video",
+    low_conf_hint: "Low confidence (<50%). Kept neutral name; check suggestions below or use «Search in browser».",
+    unidentified_hint: "No reliable match found. Edit the title manually or use «Search in browser».",
 };
 
 pub fn strings(lang: UiLang) -> &'static Strings {

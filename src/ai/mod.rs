@@ -67,7 +67,7 @@ pub enum IdentifyEvent {
 }
 
 /// Apply identification results to a `SongSegment`, persist canonical high-confidence matches
-/// to the local repertoire cache, and apply translated title/artist if provided.
+/// to the local repertoire cache, and apply translated title/artist only when matched (`>= 0.50`).
 pub fn apply_identification_result(
     seg: &mut SongSegment,
     transcript: String,
@@ -79,11 +79,18 @@ pub fn apply_identification_result(
 ) {
     seg.transcript = transcript;
     seg.detected_lang = detected_lang.to_uppercase();
-    if let Some(top) = candidates.first() {
+    seg.id_confidence = candidates.first().map(|c| c.score).unwrap_or(0.0);
+
+    if status == IdStatus::Matched
+        && let Some(top) = candidates.first()
+    {
         seg.title = top.title.clone();
         seg.artist = top.artist.clone();
-        seg.id_confidence = top.score;
-        if top.score >= 0.75 && top.source.contains("LRCLIB") {
+        if top.score >= 0.75
+            && (top.source.contains("LRCLIB")
+                || top.source.contains("VocaDB")
+                || top.source.contains("UtaiteDB"))
+        {
             save_to_repertoire(
                 &top.title,
                 &top.artist,
@@ -91,13 +98,19 @@ pub fn apply_identification_result(
                 &seg.transcript,
             );
         }
+        if let Some(tt) = translated_title {
+            seg.title = tt;
+        }
+        if let Some(ta) = translated_artist {
+            seg.artist = ta;
+        }
+    } else if seg.id_status != IdStatus::Manual {
+        // Do not confidently overwrite the neutral title with a <50% guess;
+        // keep suggestions visible in `seg.candidates` for manual review.
+        seg.title = format!("Song #{:02}", seg.id);
+        seg.artist.clear();
     }
-    if let Some(tt) = translated_title {
-        seg.title = tt;
-    }
-    if let Some(ta) = translated_artist {
-        seg.artist = ta;
-    }
+
     seg.candidates = candidates;
     seg.id_status = status;
 }
@@ -185,6 +198,7 @@ where
                 }
 
                 let (translated_title, translated_artist) = if cfg_w.translate_titles
+                    && status == IdStatus::Matched
                     && let Some(top) = candidates.first()
                 {
                     let (tt, ta) = translate_song_metadata(
@@ -444,5 +458,53 @@ mod integration_tests {
             let res = eng.transcribe_window(&voc, SingingLanguageHint::English).unwrap();
             println!("KimVocal2 -> WhisperSmall: {:?}", res);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{IdStatus, SongSegment, TrackCandidate};
+
+    #[test]
+    fn low_confidence_result_keeps_neutral_title_and_exposes_candidates() {
+        let mut seg = SongSegment {
+            id: 3,
+            start_secs: 10.0,
+            end_secs: 90.0,
+            title: "Song #03".into(),
+            artist: String::new(),
+            transcript: String::new(),
+            detected_lang: String::new(),
+            music_confidence: 0.9,
+            id_confidence: 0.0,
+            id_status: IdStatus::Identifying,
+            candidates: Vec::new(),
+            enabled: true,
+        };
+        let cands = vec![TrackCandidate {
+            title: "Random Guess".into(),
+            artist: "Wrong Artist".into(),
+            album: None,
+            score: 0.42,
+            source: "Ollama (qwen2.5:14b)+iTunes (unverified)".into(),
+            snippet: "some lyrics".into(),
+        }];
+
+        apply_identification_result(
+            &mut seg,
+            "some lyrics".into(),
+            "ja".into(),
+            cands,
+            IdStatus::LowConfidence,
+            Some("Translated Guess".into()),
+            Some("Translated Artist".into()),
+        );
+
+        assert_eq!(seg.title, "Song #03");
+        assert!(seg.artist.is_empty());
+        assert_eq!(seg.id_status, IdStatus::LowConfidence);
+        assert!((seg.id_confidence - 0.42).abs() < 1e-4);
+        assert_eq!(seg.candidates.len(), 1);
     }
 }

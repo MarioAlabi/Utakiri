@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="0.1.1"
+VERSION="0.1.2"
 RELEASE="1"
 RPM_TOP="/tmp/utakiri-rpmbuild"
 OUT_RPM="$ROOT_DIR/releases/Utakiri-x86_64.rpm"

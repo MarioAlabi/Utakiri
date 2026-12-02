@@ -184,44 +184,75 @@ pub fn identify_from_lyrics(
     // Deduplicate by lowercase (title, artist), keeping highest score
     let mut dedup = deduplicate_candidates(candidates);
 
-    // Optional Ollama fallback/refiner if online sources returned weak or empty matches
+    // Level 2 rescue for underground / Vocaloid / Utaite / indie Japanese songs missing in
+    // Genius/LRCLIB/iTunes: discover title via Yahoo JP lyric web search and verify via VocaDB/UtaiteDB/LRCLIB.
+    let top_before_web = dedup.first().map(|c| c.score).unwrap_or(0.0);
+    if use_online && is_cjk_dominant && top_before_web < 0.50 {
+        let web_hits = search_japanese_web_fallback(match_basis);
+        if !web_hits.is_empty() {
+            dedup.extend(web_hits);
+            dedup = deduplicate_candidates(dedup);
+        }
+    }
+
+    // Optional Ollama fallback/refiner if verified online sources returned weak or empty matches.
+    // Note: iTunes metadata alone does NOT verify lyrics, so unverified Ollama guesses stay < 0.50.
     let top_score = dedup.first().map(|c| c.score).unwrap_or(0.0);
     if use_ollama
-        && top_score < 0.55
+        && top_score < 0.50
         && let Ok(Some((llm_title, llm_artist))) =
             query_ollama_song_guess(match_basis, detected_lang, ollama_model)
     {
+        let mut ollama_verified = false;
         if use_online
             && let Ok(mut verified) =
                 query_lrclib(&format!("{llm_title} {llm_artist}"), match_basis)
         {
             for v in &mut verified {
                 v.source = "Ollama+LRCLIB".to_string();
-                v.score = (v.score + 0.15).min(0.95);
+                v.score = (v.score + 0.12).min(0.95);
+                if v.score >= 0.50 {
+                    ollama_verified = true;
+                }
             }
             dedup.extend(verified);
         }
         if use_online
-            && let Ok(Some((it_title, it_artist, album))) =
-                query_itunes_normalize(&llm_title, &llm_artist, detected_lang, is_cjk_dominant)
+            && !ollama_verified
+            && let Ok(voca_hits) =
+                query_vocadb_candidates("https://vocadb.net", "VocaDB", &llm_title, match_basis)
         {
-            dedup.push(TrackCandidate {
-                title: it_title,
-                artist: it_artist,
-                album,
-                score: 0.65,
-                source: format!("Ollama ({ollama_model})+iTunes"),
-                snippet: match_basis.chars().take(120).collect(),
-            });
-        } else {
-            dedup.push(TrackCandidate {
-                title: llm_title,
-                artist: llm_artist,
-                album: None,
-                score: 0.52,
-                source: format!("Ollama ({ollama_model})"),
-                snippet: match_basis.chars().take(120).collect(),
-            });
+            for mut v in voca_hits {
+                if v.score >= 0.50 {
+                    v.source = format!("Ollama ({ollama_model})+VocaDB");
+                    ollama_verified = true;
+                }
+                dedup.push(v);
+            }
+        }
+        if !ollama_verified {
+            if use_online
+                && let Ok(Some((it_title, it_artist, album))) =
+                    query_itunes_normalize(&llm_title, &llm_artist, detected_lang, is_cjk_dominant)
+            {
+                dedup.push(TrackCandidate {
+                    title: it_title,
+                    artist: it_artist,
+                    album,
+                    score: 0.42,
+                    source: format!("Ollama ({ollama_model})+iTunes (unverified)"),
+                    snippet: match_basis.chars().take(120).collect(),
+                });
+            } else {
+                dedup.push(TrackCandidate {
+                    title: llm_title,
+                    artist: llm_artist,
+                    album: None,
+                    score: 0.35,
+                    source: format!("Ollama ({ollama_model}) (unverified)"),
+                    snippet: match_basis.chars().take(120).collect(),
+                });
+            }
         }
         dedup = deduplicate_candidates(dedup);
     }
@@ -450,20 +481,20 @@ fn build_search_queries(cleaned: &str, use_word_windows: bool) -> Vec<String> {
             .to_string()
     };
 
-    if chars.len() <= 14 {
+    if chars.len() <= 16 {
         queries.push(cleaned.to_string());
     } else {
-        // Very short opening hook (tolerates errors later in the verse)
-        queries.push(take_slice(0, 9));
+        // Prefer intact ~16-char opening/middle lyric hooks before shorter fragments.
         queries.push(take_slice(0, 16));
         let mid = chars.len() / 2;
-        queries.push(take_slice(mid.saturating_sub(6), 14));
+        queries.push(take_slice(mid.saturating_sub(6), 15));
         if chars.len() > 45 {
-            queries.push(take_slice(chars.len() * 2 / 3, 14));
+            queries.push(take_slice(chars.len() * 2 / 3, 15));
         }
         if chars.len() > 60 {
             queries.push(take_slice(chars.len().saturating_sub(16), 16));
         }
+        queries.push(take_slice(0, 10));
     }
     queries.retain(|q| q.chars().count() >= 5);
     queries.dedup();
@@ -1095,6 +1126,445 @@ fn query_genius_english_meta(title: &str, artist: &str) -> Option<(Option<String
     None
 }
 
+/// Level 2 web rescue for underground/Vocaloid/Utaite Japanese songs:
+/// 1) Query Yahoo Japan with transcribed lyric phrases + `歌詞`
+/// 2) Extract clean song titles from result headings
+/// 3) Verify lyrics & metadata via VocaDB, UtaiteDB, and LRCLIB
+fn search_japanese_web_fallback(match_basis: &str) -> Vec<TrackCandidate> {
+    let hooks = build_search_queries(match_basis, false);
+    let mut seen_titles: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+
+    for hook in hooks.iter().take(3) {
+        let Ok(found) = query_yahoo_jp_titles(hook) else {
+            continue;
+        };
+        let mut found_verified = false;
+        for (title, hint_artist) in found.into_iter().take(5) {
+            if seen_titles.iter().any(|t| t.eq_ignore_ascii_case(&title)) {
+                continue;
+            }
+            seen_titles.push(title.clone());
+
+            for (host, label) in [
+                ("https://vocadb.net", "VocaDB"),
+                ("https://utaitedb.net", "UtaiteDB"),
+            ] {
+                if let Ok(hits) = query_vocadb_candidates(host, label, &title, match_basis) {
+                    for h in hits {
+                        if h.score >= 0.50 {
+                            found_verified = true;
+                        }
+                        out.push(h);
+                    }
+                }
+                if found_verified {
+                    break;
+                }
+            }
+
+            if !found_verified
+                && let Ok(mut lrc_hits) = query_lrclib(&title, match_basis)
+            {
+                for h in &mut lrc_hits {
+                    if h.score >= 0.50 {
+                        found_verified = true;
+                    }
+                    h.source = "Yahoo JP + LRCLIB".to_string();
+                }
+                out.extend(lrc_hits);
+            }
+
+            if !found_verified && out.is_empty() && !title.trim().is_empty() {
+                out.push(TrackCandidate {
+                    title,
+                    artist: hint_artist,
+                    album: None,
+                    score: 0.44,
+                    source: "Yahoo JP (Web)".to_string(),
+                    snippet: match_basis.chars().take(120).collect(),
+                });
+            }
+            if found_verified {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+fn query_yahoo_jp_titles(lyric_hook: &str) -> Result<Vec<(String, String)>, String> {
+    let url = format!(
+        "https://search.yahoo.co.jp/search?p={}",
+        url_encode(&format!("{lyric_hook} 歌詞"))
+    );
+    let html = http_agent(8)
+        .get(&url)
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/128.0 Safari/537.36",
+        )
+        .header("Accept-Language", "ja,en;q=0.9")
+        .call()
+        .map_err(|e| format!("Yahoo JP request failed: {e}"))?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Yahoo JP read failed: {e}"))?;
+
+    Ok(parse_yahoo_jp_titles(&html))
+}
+
+fn parse_yahoo_jp_titles(html: &str) -> Vec<(String, String)> {
+    // Skip `<head>` / `<style>` CSS rules (e.g. `.sw-Card__titleCaption`) by scanning from `<body>`.
+    let body = html.find("<body").map(|i| &html[i..]).unwrap_or(html);
+    let mut raw_blocks = extract_tag_inner_by_marker(body, "<h3", "</h3>");
+    if raw_blocks.is_empty() {
+        raw_blocks = extract_tag_inner_by_marker(body, "sw-Card__title\"", "</");
+    }
+
+    let mut out = Vec::new();
+    for raw in raw_blocks {
+        let stripped = strip_html_and_entities(&raw);
+        if let Some((title, artist)) = clean_web_result_to_song(&stripped)
+            && !out.iter().any(|(t, _): &(String, String)| t == &title)
+        {
+            out.push((title, artist));
+            if out.len() >= 6 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn extract_tag_inner_by_marker(html: &str, marker: &str, end_tag: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = html[pos..].find(marker) {
+        let m_idx = pos + rel;
+        let Some(gt_rel) = html[m_idx..].find('>') else {
+            break;
+        };
+        let content_start = m_idx + gt_rel + 1;
+        let Some(end_rel) = html[content_start..].find(end_tag) else {
+            break;
+        };
+        results.push(html[content_start..content_start + end_rel].to_string());
+        pos = content_start + end_rel + end_tag.len();
+    }
+    results
+}
+
+fn strip_html_and_entities(raw: &str) -> String {
+    let mut no_tags = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => no_tags.push(ch),
+            _ => {}
+        }
+    }
+    no_tags
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn clean_web_result_to_song(raw: &str) -> Option<(String, String)> {
+    let mut s = raw.trim().to_string();
+    if s.is_empty()
+        || matches!(
+            s.as_str(),
+            "試聴" | "歌詞" | "動画" | "画像" | "ニュース" | "検索" | "すべて" | "他の人はこちらも検索"
+        )
+        || s.ends_with("の動画")
+        || s.ends_with("歌詞の動画")
+        || s.contains("タイピング練習")
+    {
+        return None;
+    }
+
+    // Remove common Japanese video/lyrics site suffixes
+    for suffix in [
+        " - YouTube",
+        " - ニコニコ動画",
+        "_哔哩哔哩",
+        " - 歌ネット",
+        " - うたてん",
+        " - UtaTen",
+        " - 歌詞タイム",
+        " - 初音ミク Wiki - atwiki（アットウィキ）",
+        " - 初音ミク Wiki",
+        " - Vocaloid Lyrics Wiki - Miraheze",
+        " - Vocaloid Lyrics Wiki",
+        "ふりがな付",
+        "の歌詞",
+        " 歌詞",
+        "歌詞",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim().to_string();
+        }
+    }
+
+    // Strip leading/trailing bracketed tags like 【MMD】 or 【初音ミク】
+    loop {
+        let trimmed = s.trim();
+        if trimmed.starts_with('【')
+            && let Some(end) = trimmed.find('】')
+        {
+            s = trimmed[end + '】'.len_utf8()..].trim().to_string();
+            continue;
+        }
+        if trimmed.starts_with('[')
+            && let Some(end) = trimmed.find(']')
+        {
+            s = trimmed[end + 1..].trim().to_string();
+            continue;
+        }
+        break;
+    }
+    if let Some(idx) = s.find('【') {
+        let head = s[..idx].trim();
+        if head.chars().count() >= 2 {
+            s = head.to_string();
+        }
+    }
+
+    // Split `Title 歌詞 Artist ...` (e.g. UtaTen headings) or `Titleの歌詞 | Artist`
+    let (title, artist) = if let Some((l, r)) = s.split_once(" 歌詞 ") {
+        let clean_r = r.trim().trim_end_matches("ふりがな付").trim().to_string();
+        (l.trim().to_string(), clean_r)
+    } else if let Some((l, r)) = s.split_once(" | ") {
+        let clean_l = l.trim().trim_end_matches("の歌詞").trim().to_string();
+        (clean_l, r.trim().to_string())
+    } else if let Some((l, r)) = s.split_once(" / ") {
+        (l.trim().to_string(), r.trim().to_string())
+    } else if let Some((l, r)) = s.split_once("／") {
+        (l.trim().to_string(), r.trim().to_string())
+    } else if let Some((l, r)) = s.split_once(" - ") {
+        (l.trim().to_string(), r.trim().to_string())
+    } else {
+        (s.trim().to_string(), String::new())
+    };
+
+    if title.chars().count() < 2 || title.chars().count() > 60 {
+        return None;
+    }
+    Some((title, artist))
+}
+
+fn fetch_vocadb_items(base_url: &str, query: &str) -> Result<Vec<serde_json::Value>, String> {
+    let url = format!(
+        "{base_url}/api/songs?query={}&maxResults=4&fields=Lyrics,Names,Artists",
+        url_encode(query)
+    );
+    let body = http_agent(8)
+        .get(&url)
+        .header("User-Agent", "Utakiri/0.1.2 (Malabi)")
+        .call()
+        .map_err(|e| format!("VocaDB request failed: {e}"))?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("VocaDB read failed: {e}"))?;
+    let root: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("VocaDB JSON error: {e}"))?;
+    Ok(root["items"].as_array().cloned().unwrap_or_default())
+}
+
+fn extract_vocadb_english_names(item: &serde_json::Value) -> (Option<String>, Option<String>) {
+    let orig_name = item["name"].as_str().unwrap_or("").trim();
+    let mut romaji: Option<String> = None;
+    let mut english: Option<String> = None;
+
+    if let Some(names) = item["names"].as_array() {
+        for n in names {
+            let lang = n["language"].as_str().unwrap_or("");
+            let val = n["value"].as_str().unwrap_or("").trim();
+            if val.is_empty() || !val.chars().any(|c| c.is_ascii_alphabetic()) {
+                continue;
+            }
+            if lang == "Romaji" && romaji.is_none() {
+                romaji = Some(val.to_string());
+            } else if lang == "English" && english.is_none() {
+                english = Some(val.to_string());
+            }
+        }
+    }
+
+    let title_out = romaji.or(english).map(|lat| {
+        if !orig_name.is_empty() && has_cjk_or_hangul(orig_name) {
+            format!("{lat} ({orig_name})")
+        } else {
+            lat
+        }
+    });
+
+    let mut producer: Option<String> = None;
+    let mut vocalist: Option<String> = None;
+    if let Some(artists) = item["artists"].as_array() {
+        for a in artists {
+            let cat = a["categories"].as_str().unwrap_or("");
+            let is_prod = cat.contains("Producer");
+            let is_voc = cat.contains("Vocalist");
+            if (!is_prod && !is_voc) || (is_prod && producer.is_some()) || (is_voc && vocalist.is_some()) {
+                continue;
+            }
+            let raw_name = a["name"].as_str().unwrap_or("").trim();
+            let resolved = if !raw_name.is_empty() && !needs_title_translation(raw_name) {
+                Some(raw_name.to_string())
+            } else {
+                a["artist"]["additionalNames"].as_str().and_then(|add| {
+                    add.split(',')
+                        .map(|s| s.trim())
+                        .find(|s| {
+                            !s.is_empty()
+                                && !needs_title_translation(s)
+                                && s.chars().any(|c| c.is_ascii_alphabetic())
+                        })
+                        .map(|s| s.to_string())
+                })
+            };
+            if let Some(name) = resolved {
+                if is_prod && producer.is_none() {
+                    producer = Some(name);
+                } else if is_voc && vocalist.is_none() {
+                    vocalist = Some(name);
+                }
+            }
+        }
+    }
+    let artist_parts: Vec<String> = [producer, vocalist].into_iter().flatten().collect();
+    let artist_out = if artist_parts.is_empty() {
+        None
+    } else {
+        Some(artist_parts.join(" / "))
+    };
+
+    (title_out, artist_out)
+}
+
+fn query_vocadb_candidates(
+    base_url: &str,
+    label: &str,
+    title_query: &str,
+    full_transcript: &str,
+) -> Result<Vec<TrackCandidate>, String> {
+    let mut search_terms = vec![title_query.trim().to_string()];
+    let no_parens = strip_all_parens(title_query);
+    if no_parens.chars().count() >= 2 && !search_terms.contains(&no_parens) {
+        search_terms.push(no_parens.clone());
+    }
+    // Headings like "羽生まゐご 懺悔参り" include producer + title; VocaDB song search matches title alone.
+    for tok in no_parens.split_whitespace().rev() {
+        if tok.chars().count() >= 2 && !search_terms.iter().any(|s| s == tok) {
+            search_terms.push(tok.to_string());
+        }
+    }
+
+    let mut items = Vec::new();
+    for term in search_terms {
+        if term.is_empty() {
+            continue;
+        }
+        if let Ok(found) = fetch_vocadb_items(base_url, &term)
+            && !found.is_empty()
+        {
+            items = found;
+            break;
+        }
+    }
+    let mut out = Vec::new();
+
+    for item in items {
+        let name = item["name"].as_str().unwrap_or("").trim();
+        if name.is_empty() {
+            continue;
+        }
+        let artist = item["artistString"].as_str().unwrap_or("").trim().to_string();
+        let orig_lyrics = item["lyrics"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|l| l["translationType"].as_str() == Some("Original"))
+                    .or_else(|| arr.first())
+            })
+            .and_then(|l| l["value"].as_str())
+            .unwrap_or("");
+
+        if orig_lyrics.trim().is_empty() {
+            if name == no_parens || no_parens.contains(name) {
+                out.push(TrackCandidate {
+                    title: name.to_string(),
+                    artist,
+                    album: None,
+                    score: 0.38,
+                    source: format!("Yahoo JP + {label} (unverified)"),
+                    snippet: full_transcript.chars().take(120).collect(),
+                });
+            }
+            continue;
+        }
+
+        let sim = lyric_similarity(full_transcript, orig_lyrics);
+        if sim >= 0.30 {
+            out.push(TrackCandidate {
+                title: name.to_string(),
+                artist,
+                album: None,
+                score: (0.58 + sim * 0.39).min(0.97),
+                source: format!("Yahoo JP + {label}"),
+                snippet: orig_lyrics.lines().take(3).collect::<Vec<_>>().join(" / "),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn query_vocadb_english_meta(title: &str, artist: &str) -> Option<(Option<String>, Option<String>)> {
+    let clean_t = strip_all_parens(title);
+    if clean_t.chars().count() < 2 {
+        return None;
+    }
+    for host in ["https://vocadb.net", "https://utaitedb.net"] {
+        let Ok(items) = fetch_vocadb_items(host, &clean_t) else {
+            continue;
+        };
+        for item in items {
+            let name = item["name"].as_str().unwrap_or("").trim();
+            let item_art = item["artistString"].as_str().unwrap_or("").trim();
+            if name != clean_t && !name.contains(&clean_t) {
+                continue;
+            }
+            if !artist.trim().is_empty() && !item_art.is_empty() && !artists_compatible(artist, item_art) {
+                // Allow exact song match if it has names and artist is generic/empty
+                let first_producer = item["artists"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|a| a["name"].as_str())
+                    .unwrap_or("");
+                if !first_producer.is_empty() && !artists_compatible(artist, first_producer) {
+                    continue;
+                }
+            }
+            let (t_out, a_out) = extract_vocadb_english_names(&item);
+            if t_out.is_some() || a_out.is_some() {
+                return Some((t_out, a_out));
+            }
+        }
+    }
+    None
+}
+
 /// Look up international English release title/artist from Apple iTunes US storefront.
 fn query_itunes_us_english(title: &str, artist: &str) -> Option<(Option<String>, Option<String>)> {
     let clean_t = strip_all_parens(title);
@@ -1169,7 +1639,11 @@ pub fn translate_song_metadata(
     let mut out_title = format_english_preferred_title(title);
     let mut out_artist = format_english_preferred_artist(artist);
 
-    if !needs_title_translation(&out_title) && !needs_title_translation(&out_artist) {
+    let artist_needs_tr = |s: &str| {
+        needs_title_translation(s) || (has_cjk_or_hangul(s) && !s.contains('('))
+    };
+
+    if !needs_title_translation(&out_title) && !artist_needs_tr(&out_artist) {
         return (out_title, out_artist);
     }
 
@@ -1180,8 +1654,24 @@ pub fn translate_song_metadata(
         {
             out_title = t;
         }
-        if needs_title_translation(&out_artist)
+        if artist_needs_tr(&out_artist)
             && let Some(a) = ga
+        {
+            out_artist = a;
+        }
+    }
+
+    // Step 2b: VocaDB / UtaiteDB romaji & English names (ideal for Vocaloid/Utaite songs)
+    if (needs_title_translation(&out_title) || artist_needs_tr(&out_artist))
+        && let Some((vt, va)) = query_vocadb_english_meta(&out_title, &out_artist)
+    {
+        if needs_title_translation(&out_title)
+            && let Some(t) = vt
+        {
+            out_title = t;
+        }
+        if artist_needs_tr(&out_artist)
+            && let Some(a) = va
         {
             out_artist = a;
         }
@@ -1452,5 +1942,66 @@ mod tests {
             "Buriki no Dance (ブリキノダンス)"
         );
         assert_eq!(format_english_preferred_artist("ハチ (HACHI)"), "HACHI");
+    }
+
+    #[test]
+    fn parses_yahoo_jp_titles_and_vocadb_romaji_metadata() {
+        let html = r#"
+            <html><head><style>.sw-Card__titleCaption{margin:0}.sw-Card__title{color:#000}</style></head>
+            <body>
+            <h3 class="sw-Card__title"><span>試聴</span></h3>
+            <h3 class="sw-Card__title"><span>懺悔参り 歌詞 羽生まゐご feat. v flower ふりがな付 - うたてん</span></h3>
+            <h3 class="sw-Card__title"><span>羽生まゐご 懺悔参り 歌詞 - 歌ネット</span></h3>
+            <h3 class="sw-Card__title"><span>懺悔参り / flower - YouTube</span></h3>
+            <h3 class="sw-Card__title"><span>【MMD】ブリキノダンス 歌詞 - ニコニコ動画</span></h3>
+            </body></html>
+        "#;
+        let parsed = parse_yahoo_jp_titles(html);
+        assert_eq!(parsed[0], ("懺悔参り".to_string(), "羽生まゐご feat. v flower".to_string()));
+        assert_eq!(parsed[1].0, "羽生まゐご 懺悔参り".to_string());
+        assert_eq!(parsed[2].0, "ブリキノダンス".to_string());
+
+        let voca_item = serde_json::json!({
+            "name": "懺悔参り",
+            "artistString": "羽生まゐご feat. v flower",
+            "names": [
+                { "language": "Japanese", "value": "懺悔参り" },
+                { "language": "Romaji", "value": "Zange Mairi" },
+                { "language": "English", "value": "Repentance Pilgrimage" }
+            ],
+            "artists": [
+                {
+                    "categories": "Producer",
+                    "name": "羽生まゐご",
+                    "artist": { "additionalNames": "Hanyuu Maigo, 羽生迷子" }
+                },
+                {
+                    "categories": "Vocalist",
+                    "name": "v flower",
+                    "artist": { "additionalNames": "flower" }
+                }
+            ]
+        });
+        let (title_en, artist_en) = extract_vocadb_english_names(&voca_item);
+        assert_eq!(title_en.as_deref(), Some("Zange Mairi (懺悔参り)"));
+        assert_eq!(artist_en.as_deref(), Some("Hanyuu Maigo / v flower"));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_zange_mairi_web_rescue() {
+        let heard = "癒しないさ 子供騙しおまじない 逆さの地蔵 神様も神様も 夜は寂しいか いさ 状況とて変わらないような 願わくば";
+        let (cands, status) = identify_from_lyrics(heard, "ja", true, false, "qwen2.5:14b");
+        println!("STATUS: {status:?}");
+        for c in &cands {
+            println!("CAND: {:.2} | {} - {} [{}]", c.score, c.title, c.artist, c.source);
+        }
+        let top = cands.first().expect("expected Zange Mairi match");
+        assert!(top.title.contains("懺悔参り"), "got {:?}", top);
+        assert!(top.score >= 0.70, "expected >= 0.70, got {}", top.score);
+        let (t_en, a_en) = translate_song_metadata(&top.title, &top.artist, "ja", false, "qwen2.5:14b");
+        println!("ENGLISH: {t_en} - {a_en}");
+        assert!(t_en.contains("Zange Mairi"), "got {t_en}");
+        assert!(a_en.contains("Hanyuu Maigo"), "got {a_en}");
     }
 }

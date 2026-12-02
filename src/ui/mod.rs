@@ -706,18 +706,20 @@ impl eframe::App for UtakiriApp {
                         }
 
                         let has_media = self.media.is_some();
-                        let has_segs = !self.segments.is_empty();
+                        let has_enabled = self.segments.iter().any(|seg| seg.enabled);
 
                         let id_btn = egui::Button::new(
                             egui::RichText::new(s.identify_all_btn).strong(),
                         )
                         .fill(Palette::ACCENT_INDIGO);
                         if ui
-                            .add_enabled(has_media && has_segs && !self.is_busy, id_btn)
+                            .add_enabled(has_media && has_enabled && !self.is_busy, id_btn)
                             .clicked()
                         {
-                            let all_idx: Vec<usize> = (0..self.segments.len()).collect();
-                            self.run_identification(all_idx);
+                            let enabled_idx: Vec<usize> = (0..self.segments.len())
+                                .filter(|&i| self.segments[i].enabled)
+                                .collect();
+                            self.run_identification(enabled_idx);
                         }
 
                         let detect_btn = egui::Button::new(
@@ -1077,6 +1079,7 @@ impl eframe::App for UtakiriApp {
                                         } else {
                                             egui::Stroke::new(1.0_f32, Palette::BORDER)
                                         };
+                                        let mut cb_right = 0.0_f32;
                                         let resp = egui::Frame::new()
                                             .fill(bg)
                                             .stroke(stroke)
@@ -1084,24 +1087,34 @@ impl eframe::App for UtakiriApp {
                                             .inner_margin(egui::Margin::symmetric(10, 7))
                                             .show(ui, |ui| {
                                                 ui.horizontal(|ui| {
-                                                    ui.checkbox(&mut seg.enabled, "");
+                                                    let cb = ui.checkbox(&mut seg.enabled, "");
+                                                    cb_right = cb.rect.right();
                                                     let title_text = format_song_label(
                                                         seg,
                                                         &self.settings.export,
                                                         self.settings.ui_lang,
                                                     );
-                                                    let lbl = ui.selectable_label(
-                                                        is_sel,
-                                                        egui::RichText::new(title_text).strong(),
-                                                    );
-                                                    if lbl.clicked() {
-                                                        clicked_idx = Some(idx);
-                                                    }
+                                                    ui.label(egui::RichText::new(title_text).strong());
                                                     ui.with_layout(
                                                         egui::Layout::right_to_left(
                                                             egui::Align::Center,
                                                         ),
                                                         |ui| {
+                                                            if seg.id_status == IdStatus::LowConfidence {
+                                                                badge(
+                                                                    ui,
+                                                                    &format!("⚠ {:.0}%", seg.id_confidence * 100.0),
+                                                                    Palette::ACCENT_AMBER,
+                                                                );
+                                                            } else if seg.id_status == IdStatus::Unidentified
+                                                                && !seg.transcript.is_empty()
+                                                            {
+                                                                badge(
+                                                                    ui,
+                                                                    "?",
+                                                                    Palette::ACCENT_CORAL,
+                                                                );
+                                                            }
                                                             if !seg.detected_lang.is_empty() {
                                                                 badge(
                                                                     ui,
@@ -1123,7 +1136,19 @@ impl eframe::App for UtakiriApp {
                                                     );
                                                 });
                                             });
-                                        if resp.response.clicked() {
+                                        let click_rect = egui::Rect::from_min_max(
+                                            egui::pos2(cb_right + 4.0, resp.response.rect.top()),
+                                            resp.response.rect.max,
+                                        );
+                                        if ui
+                                            .interact(
+                                                click_rect,
+                                                ui.id().with(("track_row_click", seg.id)),
+                                                egui::Sense::click(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
                                             clicked_idx = Some(idx);
                                         }
                                         ui.add_space(4.0);
@@ -1131,7 +1156,13 @@ impl eframe::App for UtakiriApp {
                                     if let Some(i) = clicked_idx {
                                         self.selected_idx = Some(i);
                                         let target_t = self.segments[i].start_secs;
-                                        self.timeline.playhead_secs = target_t;
+                                        let target_end = self.segments[i].end_secs;
+                                        let total_dur = self
+                                            .media
+                                            .as_ref()
+                                            .map(|m| m.duration_secs)
+                                            .unwrap_or(0.0);
+                                        self.timeline.focus_segment(target_t, target_end, total_dur);
                                         if let Some(media) = &self.media {
                                             self.player.seek(&media.path, media.has_video, target_t);
                                         }
@@ -1384,6 +1415,26 @@ impl eframe::App for UtakiriApp {
                                             }
                                         }
                                     });
+
+                                    if seg.id_status == IdStatus::LowConfidence {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "⚠ {:.0}% · {}",
+                                                seg.id_confidence * 100.0,
+                                                s.low_conf_hint
+                                            ))
+                                            .small()
+                                            .color(Palette::ACCENT_AMBER),
+                                        );
+                                    } else if seg.id_status == IdStatus::Unidentified
+                                        && !seg.transcript.is_empty()
+                                    {
+                                        ui.label(
+                                            egui::RichText::new(format!("⚠ {}", s.unidentified_hint))
+                                                .small()
+                                                .color(Palette::ACCENT_CORAL),
+                                        );
+                                    }
 
                                     egui::Grid::new("inspector_fields")
                                         .num_columns(2)

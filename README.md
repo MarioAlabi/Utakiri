@@ -13,7 +13,7 @@ Herramienta ligera en **Rust** con IA local para separar automáticamente las ca
   - Transcribe con **Whisper (`whisper.cpp` Vulkan GPU por defecto, compatible con AMD / Intel / NVIDIA, con fallback automático a CPU)** en tiers `Base`, `Small` o `Large-v3-Turbo`, soportando cambio de idioma (**JA / KO / EN / ES** o detección automática).
   - Limpieza automática de conteos/alucinaciones en inglés cuando domina texto japonés/coreano y segunda ventana de refuerzo para desempatar canciones del mismo artista.
   - Aislamiento vocal opcional (**Kim Vocal 2** MDX-Net ONNX) cuando la pista karaoke tapa la voz.
-  - Búsqueda de letras en **Genius** + verificación cruzada de letra completa en **LRCLIB** + normalización en **iTunes**, caché local (`repertoire.json`) y refinamiento opcional con **Ollama** local.
+  - Búsqueda de letras en **Genius** + verificación cruzada de letra completa en **LRCLIB** + normalización en **iTunes**, rescate web (**Yahoo JP + VocaDB / UtaiteDB**) para temas Vocaloid/Utaite/indie, caché local (`repertoire.json`) y refinamiento opcional con **Ollama** local.
 - **Vista previa de video integrada:** reproductor ligero con controles de velocidad (`-4x`, `-2x`, `-1x`, `1x`, `2x`, `4x`) y scrub por fotograma.
 - **Gestor de modelos integrado:** descarga los modelos directamente dentro de la app hacia el directorio de datos local (`$XDG_DATA_HOME/utakiri/models/` en Linux o `%LOCALAPPDATA%\utakiri\models\` en Windows).
 - **Exportación flexible:**
@@ -39,6 +39,7 @@ Las compilaciones listas para instalar se publican en **[Releases](../../release
   ```
 - **AppImage (distros actuales):** descarga `Utakiri-x86_64.AppImage`, dale permisos (`chmod +x Utakiri-x86_64.AppImage`) y ejecútalo.
 - **RPM (Fedora reciente):** descarga `Utakiri-x86_64.rpm` e instálalo con `sudo dnf install ./Utakiri-x86_64.rpm`.
+- **Windows (x86_64 `.exe`, experimental):** descarga `Utakiri-x86_64.exe` (requiere `ffmpeg.exe`, `ffprobe.exe` y `ffplay.exe` en `PATH` y Visual C++ Redistributable 2015–2022).
 
 ## Compilar y empaquetar desde código fuente
 ```bash

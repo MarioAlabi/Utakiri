@@ -33,6 +33,30 @@ impl Default for TimelineState {
     }
 }
 
+impl TimelineState {
+    /// Jump playhead to `start_secs` and pan the zoomed timeline so `[start_secs, end_secs]` is visible.
+    pub fn focus_segment(&mut self, start_secs: f64, end_secs: f64, duration_secs: f64) {
+        self.playhead_secs = if duration_secs > 0.0 {
+            start_secs.clamp(0.0, duration_secs)
+        } else {
+            start_secs.max(0.0)
+        };
+        if duration_secs > 0.0 && self.zoom > 1.01 {
+            let vis_dur = duration_secs / self.zoom as f64;
+            let max_start = (duration_secs - vis_dur).max(0.0);
+            if max_start > 1e-6 {
+                let seg_dur = (end_secs - start_secs).max(0.0);
+                let target_vis_start = if seg_dur >= vis_dur {
+                    start_secs
+                } else {
+                    0.5 * (start_secs + end_secs) - 0.5 * vis_dur
+                };
+                self.scroll_ratio = (target_vis_start / max_start).clamp(0.0, 1.0) as f32;
+            }
+        }
+    }
+}
+
 pub enum TimelineAction {
     None,
     Seek(f64),
@@ -389,4 +413,28 @@ fn choose_tick_step(visible_secs: f64) -> f64 {
         }
     }
     1800.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_segment_centers_zoomed_window_and_moves_playhead() {
+        let mut st = TimelineState {
+            zoom: 4.0,
+            scroll_ratio: 0.0,
+            playhead_secs: 0.0,
+            drag_mode: None,
+        };
+        // 3600s VOD, 4x zoom -> vis_dur = 900s, max_start = 2700s.
+        // Song at 1800..2000s (mid 1900s) -> target_vis_start = 1450s -> scroll_ratio ~ 0.537.
+        st.focus_segment(1800.0, 2000.0, 3600.0);
+        assert!((st.playhead_secs - 1800.0).abs() < 1e-6);
+        assert!(
+            (st.scroll_ratio - (1450.0 / 2700.0) as f32).abs() < 1e-4,
+            "unexpected scroll_ratio {}",
+            st.scroll_ratio
+        );
+    }
 }
