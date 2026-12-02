@@ -24,25 +24,26 @@ Herramienta ligera en **Rust** con IA local para separar automáticamente las ca
 - Drivers **Vulkan** actualizados (opcional; si no hay GPU Vulkan compatible, Whisper cambia automáticamente a CPU).
 
 ## Descargas e instalación (`Releases`)
-Las compilaciones listas para instalar se publican en el apartado **[Releases](../../releases)** de GitHub:
+Las compilaciones listas para instalar se publican en el apartado **[Releases](../../releases)** de GitHub.  
+Para Linux **se recomienda instalar como Flatpak o AppImage**:
 
-- **Linux (AppImage):** descarga `Utakiri-x86_64.AppImage`, dale permisos de ejecución (`chmod +x Utakiri-x86_64.AppImage`) y ejecútalo.
-- **Linux (Flatpak):** descarga `Utakiri-x86_64.flatpak` e instálalo con:
+- **Linux (Flatpak — recomendado):** descarga `Utakiri-x86_64.flatpak` e instálalo con:
   ```bash
   flatpak install --user Utakiri-x86_64.flatpak
   flatpak run io.github.marioalabi.Utakiri
   ```
-- **Windows (`Utakiri-x86_64.exe`):** compilado automáticamente mediante GitHub Actions.
-  > **Nota:** la versión `.exe` de Windows **no está testeada en Windows** todavía. Requiere tener `ffmpeg.exe`, `ffprobe.exe` y `ffplay.exe` en el `PATH` del sistema (o en la misma carpeta del ejecutable).
+- **Linux (AppImage — recomendado):** descarga `Utakiri-x86_64.AppImage`, dale permisos de ejecución (`chmod +x Utakiri-x86_64.AppImage`) y ejecútalo.
+- **Linux (Fedora / `.rpm`):** descarga `Utakiri-x86_64.rpm` e instálalo con `sudo dnf install ./Utakiri-x86_64.rpm` (recomendamos usar Flatpak o AppImage salvo que prefieras paquete nativo del sistema).
 
 ## Compilar y empaquetar desde código fuente
 ```bash
 cargo run --release
 ```
 
-En Linux (Fedora/Ubuntu con `glslc`, `clang-devel` / `libclang-dev` y `flatpak` + SDK `25.08`), los instaladores se generan en `releases/`:
+En Linux (Fedora/Ubuntu con `glslc`, `clang-devel` / `libclang-dev`, `rpm-build`/`rpm` y `flatpak` + SDK `25.08`), los instaladores se generan en `releases/`:
 ```bash
-chmod +x packaging/build_appimage.sh packaging/build_flatpak.sh
+chmod +x packaging/build_appimage.sh packaging/build_flatpak.sh packaging/build_rpm.sh
 ./packaging/build_appimage.sh
 ./packaging/build_flatpak.sh
+./packaging/build_rpm.sh
 ```
