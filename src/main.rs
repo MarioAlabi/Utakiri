@@ -33,9 +33,16 @@ fn main() -> eframe::Result<()> {
 
     let initial_file = std::env::args_os().nth(1).map(PathBuf::from);
 
+    let icon = std::sync::Arc::new(egui::IconData {
+        rgba: include_bytes!("../packaging/utakiri-icon.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    });
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Utakiri — by Malabi")
+            .with_icon(icon)
             .with_inner_size([1240.0, 820.0])
             .with_min_inner_size([960.0, 660.0])
             .with_drag_and_drop(true),

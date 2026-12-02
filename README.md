@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="packaging/utakiri-logo.png" width="220" alt="Utakiri logo" />
+</p>
+
 # Utakiri (歌切り) · by Malabi
 
 Herramienta ligera en **Rust** con IA local para separar automáticamente las canciones de directos (*singing streams / karaoke VODs*), identificar qué canción está cantando en vivo mediante transcripción de letra + búsqueda inteligente, y exportar clips individuales o un único video con capítulos de YouTube.

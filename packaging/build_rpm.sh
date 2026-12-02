@@ -37,12 +37,12 @@ and exports individual clips or a single Singing Cut with YouTube chapters.
 rm -rf %{buildroot}
 install -Dm755 "${ROOT_DIR}/target/release/utakiri" "%{buildroot}/usr/bin/utakiri"
 install -Dm644 "${ROOT_DIR}/packaging/utakiri.desktop" "%{buildroot}/usr/share/applications/utakiri.desktop"
-install -Dm644 "${ROOT_DIR}/packaging/utakiri.svg" "%{buildroot}/usr/share/icons/hicolor/scalable/apps/utakiri.svg"
+install -Dm644 "${ROOT_DIR}/packaging/utakiri.png" "%{buildroot}/usr/share/icons/hicolor/512x512/apps/utakiri.png"
 
 %files
 /usr/bin/utakiri
 /usr/share/applications/utakiri.desktop
-/usr/share/icons/hicolor/scalable/apps/utakiri.svg
+/usr/share/icons/hicolor/512x512/apps/utakiri.png
 EOF
 
 rpmbuild -bb --define "_topdir $RPM_TOP" --target x86_64 "$RPM_TOP/SPECS/utakiri.spec"

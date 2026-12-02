@@ -25,8 +25,8 @@ cp "$ROOT_DIR/target/release/utakiri" "$APP_DIR/usr/bin/utakiri"
 find "$ROOT_DIR/target/release" -maxdepth 1 -name "libonnxruntime*.so*" -exec cp -P {} "$APP_DIR/usr/lib/" \;
 
 cp "$ROOT_DIR/packaging/utakiri.desktop" "$APP_DIR/utakiri.desktop"
-cp "$ROOT_DIR/packaging/utakiri.svg" "$APP_DIR/utakiri.svg"
-cp "$ROOT_DIR/packaging/utakiri.svg" "$APP_DIR/.DirIcon"
+cp "$ROOT_DIR/packaging/utakiri.png" "$APP_DIR/utakiri.png"
+cp "$ROOT_DIR/packaging/utakiri.png" "$APP_DIR/.DirIcon"
 
 cat > "$APP_DIR/AppRun" <<'EOF'
 #!/usr/bin/env bash
