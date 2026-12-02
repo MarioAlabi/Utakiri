@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai;
+mod cli;
 mod i18n;
 mod media;
 mod models;
@@ -11,9 +12,22 @@ mod video;
 
 use eframe::egui;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use ui::UtakiriApp;
 
-fn main() -> eframe::Result<()> {
+fn main() -> ExitCode {
+    if let Some(code) = cli::maybe_run_cli() {
+        return code;
+    }
+
+    if let Err(err) = run_gui() {
+        eprintln!("Utakiri GUI error: {err}");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_gui() -> eframe::Result<()> {
     // `winit` 0.30 only implements external file drag-and-drop on X11, not Wayland.
     // Removing `WAYLAND_DISPLAY` when XWayland `DISPLAY` is available enables DnD in KDE/GNOME.
     #[cfg(target_os = "linux")]
@@ -41,6 +55,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id("utakiri")
             .with_title("Utakiri — by Malabi")
             .with_icon(icon)
             .with_inner_size([1240.0, 820.0])
@@ -50,7 +65,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "Utakiri",
+        "utakiri",
         options,
         Box::new(move |cc| {
             let mut app = UtakiriApp::new(cc);

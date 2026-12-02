@@ -28,6 +28,8 @@ chmod +x "$BUILD_DIR/files/bin/utakiri"
 
 install -Dm644 "$ROOT_DIR/packaging/utakiri.desktop" "$BUILD_DIR/files/share/applications/${APP_ID}.desktop"
 install -Dm644 "$ROOT_DIR/packaging/utakiri.png" "$BUILD_DIR/files/share/icons/hicolor/512x512/apps/${APP_ID}.png"
+install -Dm644 "$ROOT_DIR/packaging/utakiri-256.png" "$BUILD_DIR/files/share/icons/hicolor/256x256/apps/${APP_ID}.png"
+install -Dm644 "$ROOT_DIR/packaging/utakiri-128.png" "$BUILD_DIR/files/share/icons/hicolor/128x128/apps/${APP_ID}.png"
 
 sed -i "s/^Icon=.*/Icon=${APP_ID}/" "$BUILD_DIR/files/share/applications/${APP_ID}.desktop"
 sed -i "s/^Exec=.*/Exec=utakiri/" "$BUILD_DIR/files/share/applications/${APP_ID}.desktop"

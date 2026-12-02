@@ -3,10 +3,21 @@ pub mod segmenter;
 pub mod vocal_sep;
 pub mod whisper;
 
+use crate::ai::identifier::{
+    clean_transcript, has_cjk_or_hangul, identify_from_lyrics, identify_from_spoken_intro,
+    save_to_repertoire, translate_song_metadata,
+};
+use crate::ai::vocal_sep::isolate_vocals_to_16k;
+use crate::ai::whisper::{WhisperEngine, WhisperResult};
+use crate::media::{extract_stereo_44k_window, read_pcm_16k_window};
+use crate::models::is_model_installed;
+use crate::types::{DetectionConfig, IdStatus, ModelId, SongSegment, TrackCandidate};
 use ort::environment::Environment;
 use ort::session::{Session, builder::GraphOptimizationLevel};
+use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 static ORT_ENV: OnceLock<Result<Arc<Environment>, String>> = OnceLock::new();
 
@@ -38,6 +49,287 @@ pub fn load_onnx_session(path: &Path) -> Result<Session, String> {
         .map_err(|e| format!("ORT threads error: {e}"))?
         .commit_from_file(path)
         .map_err(|e| format!("Failed loading ONNX model {}: {e}", path.display()))
+}
+
+/// Progress and per-segment updates emitted during batch song identification.
+#[derive(Debug, Clone)]
+pub enum IdentifyEvent {
+    Progress { fraction: f32, text: String },
+    SegmentIdentified {
+        segment_id: u64,
+        transcript: String,
+        detected_lang: String,
+        candidates: Vec<TrackCandidate>,
+        status: IdStatus,
+        translated_title: Option<String>,
+        translated_artist: Option<String>,
+    },
+}
+
+/// Apply identification results to a `SongSegment`, persist canonical high-confidence matches
+/// to the local repertoire cache, and apply translated title/artist if provided.
+pub fn apply_identification_result(
+    seg: &mut SongSegment,
+    transcript: String,
+    detected_lang: String,
+    candidates: Vec<TrackCandidate>,
+    status: IdStatus,
+    translated_title: Option<String>,
+    translated_artist: Option<String>,
+) {
+    seg.transcript = transcript;
+    seg.detected_lang = detected_lang.to_uppercase();
+    if let Some(top) = candidates.first() {
+        seg.title = top.title.clone();
+        seg.artist = top.artist.clone();
+        seg.id_confidence = top.score;
+        if top.score >= 0.75 && top.source.contains("LRCLIB") {
+            save_to_repertoire(
+                &top.title,
+                &top.artist,
+                &seg.detected_lang,
+                &seg.transcript,
+            );
+        }
+    }
+    if let Some(tt) = translated_title {
+        seg.title = tt;
+    }
+    if let Some(ta) = translated_artist {
+        seg.artist = ta;
+    }
+    seg.candidates = candidates;
+    seg.id_status = status;
+}
+
+/// Shared GUI + CLI identification pipeline:
+/// 1) Runs Whisper (`Vulkan`/`CPU`) sequentially on each segment (with optional Kim Vocal 2
+///    isolation, 2nd chorus enrichment window, and 12s pre-song intro fallback).
+/// 2) Fans out Genius + LRCLIB + iTunes + optional Ollama lookups (+ title translation) across 3 worker threads.
+pub fn identify_segments_batch<F>(
+    media_path: &Path,
+    cache_path: &Path,
+    jobs: &[SongSegment],
+    cfg: &DetectionConfig,
+    on_event: F,
+) -> Result<(), String>
+where
+    F: Fn(IdentifyEvent) + Send + Sync + 'static,
+{
+    if jobs.is_empty() {
+        return Ok(());
+    }
+
+    let mut engine = WhisperEngine::load(cfg.whisper_model)?;
+    let total = jobs.len();
+    let use_kim = cfg.isolate_vocals && is_model_installed(ModelId::KimVocal2);
+    let cb: Arc<dyn Fn(IdentifyEvent) + Send + Sync> = Arc::new(on_event);
+
+    struct NetJob {
+        seg_id: u64,
+        transcript: String,
+        detected_lang: String,
+        intro_text: Option<(String, String)>,
+    }
+
+    let queue: Arc<Mutex<VecDeque<NetJob>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let producer_done = Arc::new(AtomicBool::new(false));
+    let net_done_count = Arc::new(AtomicUsize::new(0));
+    let net_workers = 3_usize.min(total.max(1));
+    let mut handles = Vec::with_capacity(net_workers);
+
+    for _ in 0..net_workers {
+        let q = Arc::clone(&queue);
+        let p_done = Arc::clone(&producer_done);
+        let done_cnt = Arc::clone(&net_done_count);
+        let cfg_w = cfg.clone();
+        let cb_w = Arc::clone(&cb);
+
+        handles.push(std::thread::spawn(move || {
+            loop {
+                let next_item = q.lock().ok().and_then(|mut l| l.pop_front());
+                let Some(item) = next_item else {
+                    if p_done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    continue;
+                };
+
+                let (mut candidates, mut status) = identify_from_lyrics(
+                    &item.transcript,
+                    &item.detected_lang,
+                    cfg_w.use_lrclib,
+                    cfg_w.use_ollama,
+                    &cfg_w.ollama_model,
+                );
+                let mut full_transcript = item.transcript;
+
+                if status == IdStatus::Unidentified
+                    && let Some((intro_txt, intro_lang)) = item.intro_text
+                {
+                    let (intro_cands, intro_status) = identify_from_spoken_intro(
+                        &intro_txt,
+                        &intro_lang,
+                        cfg_w.use_lrclib,
+                        cfg_w.use_ollama,
+                        &cfg_w.ollama_model,
+                    );
+                    if !intro_txt.trim().is_empty() {
+                        full_transcript = format!("{full_transcript}\n[Intro]: {intro_txt}");
+                    }
+                    if !intro_cands.is_empty() {
+                        candidates = intro_cands;
+                        status = intro_status;
+                    }
+                }
+
+                let (translated_title, translated_artist) = if cfg_w.translate_titles
+                    && let Some(top) = candidates.first()
+                {
+                    let (tt, ta) = translate_song_metadata(
+                        &top.title,
+                        &top.artist,
+                        &item.detected_lang,
+                        cfg_w.use_ollama,
+                        &cfg_w.ollama_model,
+                    );
+                    (
+                        (tt != top.title).then_some(tt),
+                        (ta != top.artist).then_some(ta),
+                    )
+                } else {
+                    (None, None)
+                };
+
+                cb_w(IdentifyEvent::SegmentIdentified {
+                    segment_id: item.seg_id,
+                    transcript: full_transcript,
+                    detected_lang: item.detected_lang,
+                    candidates,
+                    status,
+                    translated_title,
+                    translated_artist,
+                });
+
+                let completed = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                cb_w(IdentifyEvent::Progress {
+                    fraction: (completed as f32 / total as f32).clamp(0.05, 1.0),
+                    text: format!("Identified {completed}/{total} songs..."),
+                });
+            }
+        }));
+    }
+
+    let load_window = |start: f64, dur: f64| -> Vec<f32> {
+        if use_kim {
+            match extract_stereo_44k_window(media_path, start, dur)
+                .and_then(|(l, r)| isolate_vocals_to_16k(&l, &r))
+            {
+                Ok(vocals) if !vocals.is_empty() => vocals,
+                _ => read_pcm_16k_window(cache_path, start, dur).unwrap_or_default(),
+            }
+        } else {
+            read_pcm_16k_window(cache_path, start, dur).unwrap_or_default()
+        }
+    };
+
+    for (i, seg) in jobs.iter().enumerate() {
+        cb(IdentifyEvent::Progress {
+            fraction: ((i as f32 + 0.1) / total as f32).min(0.95),
+            text: format!(
+                "Transcribing song {}/{} [{}]...",
+                i + 1,
+                total,
+                engine.backend_label
+            ),
+        });
+
+        let probe_start = (seg.start_secs + cfg.lyric_probe_offset_secs)
+            .min((seg.end_secs - 10.0).max(seg.start_secs));
+        let probe_dur = (seg.end_secs - probe_start).clamp(8.0, 30.0);
+        let win1 = load_window(probe_start, probe_dur);
+
+        let mut chosen = engine.transcribe_window(&win1, cfg.language_hint);
+
+        if let Ok(res1) = chosen.as_ref().cloned() {
+            let c1 = clean_transcript(&res1.text);
+            if seg.duration_secs() >= 85.0 && (c1.chars().count() < 50 || cfg.use_lrclib) {
+                let probe2_start =
+                    (seg.start_secs + 55.0).min((seg.end_secs - 12.0).max(seg.start_secs));
+                if (probe2_start - probe_start).abs() >= 12.0 {
+                    let probe2_dur = (seg.end_secs - probe2_start).clamp(10.0, 30.0);
+                    let win2 = load_window(probe2_start, probe2_dur);
+                    if let Ok(res2) = engine.transcribe_window(&win2, cfg.language_hint) {
+                        let c2 = clean_transcript(&res2.text);
+                        if !c2.is_empty() {
+                            let combined_text = if c1.is_empty() {
+                                res2.text.clone()
+                            } else {
+                                format!("{}\n{}", res1.text.trim(), res2.text.trim())
+                            };
+                            let lang = if (has_cjk_or_hangul(&c2) && !has_cjk_or_hangul(&c1))
+                                || (has_cjk_or_hangul(&c2) == has_cjk_or_hangul(&c1)
+                                    && c2.chars().count() > c1.chars().count())
+                            {
+                                res2.detected_lang
+                            } else {
+                                res1.detected_lang
+                            };
+                            chosen = Ok(WhisperResult {
+                                text: combined_text,
+                                detected_lang: lang,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        match chosen {
+            Ok(res) => {
+                let intro_text = if clean_transcript(&res.text).chars().count() < 14
+                    && seg.start_secs >= 4.0
+                {
+                    let intro_start = (seg.start_secs - 12.0).max(0.0);
+                    let intro_dur = seg.start_secs - intro_start;
+                    read_pcm_16k_window(cache_path, intro_start, intro_dur)
+                        .ok()
+                        .and_then(|pcm| engine.transcribe_window(&pcm, cfg.language_hint).ok())
+                        .map(|ir| (ir.text, ir.detected_lang))
+                } else {
+                    None
+                };
+
+                if let Ok(mut q) = queue.lock() {
+                    q.push_back(NetJob {
+                        seg_id: seg.id,
+                        transcript: res.text,
+                        detected_lang: res.detected_lang,
+                        intro_text,
+                    });
+                }
+            }
+            Err(e) => {
+                cb(IdentifyEvent::SegmentIdentified {
+                    segment_id: seg.id,
+                    transcript: format!("[Error: {e}]"),
+                    detected_lang: String::new(),
+                    candidates: Vec::new(),
+                    status: IdStatus::Unidentified,
+                    translated_title: None,
+                    translated_artist: None,
+                });
+                net_done_count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    producer_done.store(true, Ordering::Relaxed);
+    for h in handles {
+        let _ = h.join();
+    }
+    Ok(())
 }
 
 #[cfg(test)]

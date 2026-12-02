@@ -155,13 +155,18 @@ pub fn identify_from_lyrics(
         }
         genius_list.sort_by(|a, b| b.score.total_cmp(&a.score));
 
-        // Normalize top Genius hit via iTunes Search API when available
+        // Normalize top Genius hit via iTunes Search API when available, preserving any
+        // international/English title annotation Genius already found (e.g. `プロポーズ (Propose)`).
         if let Some(top_g) = genius_list.first_mut()
             && let Ok(Some((official_title, official_artist, album))) =
                 query_itunes_normalize(&top_g.title, &top_g.artist, detected_lang, is_cjk_dominant)
         {
-            top_g.title = official_title;
-            top_g.artist = official_artist;
+            if !needs_title_translation(&official_title) || needs_title_translation(&top_g.title) {
+                top_g.title = official_title;
+            }
+            if !needs_title_translation(&official_artist) || needs_title_translation(&top_g.artist) {
+                top_g.artist = official_artist;
+            }
             if album.is_some() {
                 top_g.album = album;
             }
@@ -547,7 +552,7 @@ fn count_cjk_or_hangul(s: &str) -> usize {
     s.chars().filter(|&c| is_cjk_or_hangul_char(c)).count()
 }
 
-fn has_cjk_or_hangul(s: &str) -> bool {
+pub(crate) fn has_cjk_or_hangul(s: &str) -> bool {
     s.chars().any(is_cjk_or_hangul_char)
 }
 
@@ -831,6 +836,8 @@ fn is_cover_or_karaoke_track(text: &str) -> bool {
         "off vocal",
         "instrumental",
         "piano ver",
+        "(cover)",
+        "[cover]",
         "cover by",
         "tribute",
     ] {
@@ -903,6 +910,334 @@ fn run_ollama_json(prompt: &str, model: &str) -> Result<Option<(String, String)>
         return Ok(Some((t.trim().to_string(), a.trim().to_string())));
     }
     Ok(None)
+}
+
+/// Detect whether a title/artist string has CJK/Hangul text without already containing
+/// a Latin translation/romanization (at least 3 ASCII letters alongside it).
+pub(crate) fn needs_title_translation(text: &str) -> bool {
+    if !has_cjk_or_hangul(text) {
+        return false;
+    }
+    let ascii_letters = text.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    ascii_letters < 3
+}
+
+fn cjk_source_lang(text: &str, hint: &str) -> &'static str {
+    let has_hangul = text
+        .chars()
+        .any(|c| matches!(c as u32, 0xAC00..=0xD7AF | 0x3130..=0x318F));
+    if has_hangul {
+        "ko"
+    } else if hint.eq_ignore_ascii_case("ko") {
+        "ko"
+    } else {
+        "ja"
+    }
+}
+
+fn translate_text_mymemory(text: &str, src_lang: &str, dst_lang: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let url = format!(
+        "https://api.mymemory.translated.net/get?q={}&langpair={src_lang}|{dst_lang}",
+        url_encode(trimmed)
+    );
+    let body = http_agent(6)
+        .get(&url)
+        .header("User-Agent", "Utakiri/0.1 (Malabi)")
+        .call()
+        .ok()?
+        .body_mut()
+        .read_to_string()
+        .ok()?;
+    let root: serde_json::Value = serde_json::from_str(&body).ok()?;
+    if root["responseStatus"].as_i64() != Some(200) {
+        return None;
+    }
+    let translated = root["responseData"]["translatedText"]
+        .as_str()?
+        .trim()
+        .trim_matches('"')
+        .trim()
+        .to_string();
+    if translated.is_empty()
+        || translated.eq_ignore_ascii_case(trimmed)
+        || translated.to_uppercase().contains("MYMEMORY WARNING")
+    {
+        return None;
+    }
+    Some(translated)
+}
+
+/// Reorder `"日本語 (English Title)"` -> `Some(("English Title", "日本語"))` when Genius
+/// already includes an English/romaji title inside parentheses.
+fn extract_latin_parens_pair(s: &str) -> Option<(String, String)> {
+    let trimmed = s.trim();
+    let open = trimmed.rfind('(')?;
+    let close = trimmed.rfind(')')?;
+    if close <= open + 2 {
+        return None;
+    }
+    let inside = trimmed[open + 1..close].trim();
+    let outside = format!("{}{}", &trimmed[..open], &trimmed[close + 1..])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let inside_ascii = inside.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    if inside_ascii >= 3 && !has_cjk_or_hangul(inside) && has_cjk_or_hangul(&outside) {
+        Some((inside.to_string(), outside))
+    } else {
+        None
+    }
+}
+
+fn format_english_preferred_title(raw: &str) -> String {
+    if let Some((latin, cjk)) = extract_latin_parens_pair(raw) {
+        format!("{latin} ({cjk})")
+    } else {
+        raw.trim().to_string()
+    }
+}
+
+fn format_english_preferred_artist(raw: &str) -> String {
+    if let Some((latin, _)) = extract_latin_parens_pair(raw) {
+        latin
+    } else {
+        raw.trim().to_string()
+    }
+}
+
+fn artists_compatible(expected: &str, candidate: &str) -> bool {
+    let e = strip_all_parens(expected).to_lowercase();
+    let c = strip_all_parens(candidate).to_lowercase();
+    if e.is_empty() || c.is_empty() {
+        return true;
+    }
+    if e.contains(&c) || c.contains(&e) {
+        return true;
+    }
+    // Compare Latin portions if both have parenthesized romanizations, e.g. `なとり (natori)`
+    if let (Some((el, _)), Some((cl, _))) =
+        (extract_latin_parens_pair(expected), extract_latin_parens_pair(candidate))
+    {
+        let ell = el.to_lowercase();
+        let cll = cl.to_lowercase();
+        if ell.contains(&cll) || cll.contains(&ell) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Look up international/English title & romanized artist from Genius search hits.
+fn query_genius_english_meta(title: &str, artist: &str) -> Option<(Option<String>, Option<String>)> {
+    let clean_t = strip_all_parens(title);
+    let clean_a = strip_all_parens(artist);
+    let q = if clean_a.is_empty() {
+        clean_t.clone()
+    } else {
+        format!("{clean_t} {clean_a}")
+    };
+    if q.chars().count() < 2 {
+        return None;
+    }
+    let url = format!("https://genius.com/api/search/multi?q={}", url_encode(&q));
+    let body = http_agent(6)
+        .get(&url)
+        .header("User-Agent", "Utakiri/0.1 (Malabi)")
+        .call()
+        .ok()?
+        .body_mut()
+        .read_to_string()
+        .ok()?;
+    let root: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let sections = root["response"]["sections"].as_array()?;
+
+    for sec in sections {
+        let st = sec["type"].as_str().unwrap_or("");
+        if st != "song" && st != "lyric" {
+            continue;
+        }
+        let Some(hits) = sec["hits"].as_array() else {
+            continue;
+        };
+        for hit in hits.iter().take(5) {
+            if hit["type"].as_str() != Some("song") {
+                continue;
+            }
+            let res = &hit["result"];
+            let raw_title = strip_genius_annotations(res["title"].as_str().unwrap_or(""));
+            let raw_artist = res["primary_artist"]["name"].as_str().unwrap_or("").trim();
+            if raw_title.is_empty() || is_editorial_genius_entry(&raw_title, raw_artist) {
+                continue;
+            }
+            if !artists_compatible(artist, raw_artist) && !clean_t.is_empty() && !raw_title.contains(&clean_t) {
+                continue;
+            }
+            let title_opt = extract_latin_parens_pair(&raw_title)
+                .map(|(latin, cjk)| format!("{latin} ({cjk})"))
+                .or_else(|| {
+                    (!needs_title_translation(&raw_title) && raw_title.chars().any(|c| c.is_ascii_alphabetic()))
+                        .then(|| format!("{raw_title} ({clean_t})"))
+                });
+            let artist_opt = if !raw_artist.is_empty() && !needs_title_translation(raw_artist) {
+                Some(format_english_preferred_artist(raw_artist))
+            } else {
+                None
+            };
+            if title_opt.is_some() || artist_opt.is_some() {
+                return Some((title_opt, artist_opt));
+            }
+        }
+    }
+    None
+}
+
+/// Look up international English release title/artist from Apple iTunes US storefront.
+fn query_itunes_us_english(title: &str, artist: &str) -> Option<(Option<String>, Option<String>)> {
+    let clean_t = strip_all_parens(title);
+    let clean_a = strip_all_parens(artist);
+    let term = if clean_a.is_empty() {
+        clean_t.clone()
+    } else {
+        format!("{clean_t} {clean_a}")
+    };
+    if term.chars().count() < 2 {
+        return None;
+    }
+    let url = format!(
+        "https://itunes.apple.com/search?term={}&entity=song&limit=5&country=us",
+        url_encode(&term)
+    );
+    let body = http_agent(6)
+        .get(&url)
+        .header("User-Agent", "Utakiri/0.1 (Malabi)")
+        .call()
+        .ok()?
+        .body_mut()
+        .read_to_string()
+        .ok()?;
+    let root: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let results = root["results"].as_array()?;
+
+    for item in results {
+        let track = item["trackName"].as_str().unwrap_or("").trim();
+        let it_artist = item["artistName"].as_str().unwrap_or("").trim();
+        if track.is_empty()
+            || is_cover_or_karaoke_track(track)
+            || is_cover_or_karaoke_track(it_artist)
+        {
+            continue;
+        }
+        let latin_title = !needs_title_translation(track)
+            && track.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 3;
+        let latin_artist = !it_artist.is_empty()
+            && !needs_title_translation(it_artist)
+            && it_artist.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2;
+        if !latin_title && !latin_artist {
+            continue;
+        }
+        let t_out = latin_title.then(|| {
+            if has_cjk_or_hangul(&clean_t) {
+                format!("{track} ({clean_t})")
+            } else {
+                track.to_string()
+            }
+        });
+        let a_out = latin_artist.then(|| it_artist.to_string());
+        return Some((t_out, a_out));
+    }
+    None
+}
+
+/// Prefer international/English/romaji song titles & artist names (as commonly searched on YouTube)
+/// whenever available:
+/// 1) Existing Genius `"Original (English)"` annotations -> `"English (Original)"`
+/// 2) Genius international title lookup
+/// 3) Apple iTunes US (`country=us`) official release title
+/// 4) Optional Ollama lookup (official/YouTube title)
+/// 5) MyMemory (`ja/ko -> en`) fallback
+pub fn translate_song_metadata(
+    title: &str,
+    artist: &str,
+    detected_lang: &str,
+    use_ollama: bool,
+    ollama_model: &str,
+) -> (String, String) {
+    let mut out_title = format_english_preferred_title(title);
+    let mut out_artist = format_english_preferred_artist(artist);
+
+    if !needs_title_translation(&out_title) && !needs_title_translation(&out_artist) {
+        return (out_title, out_artist);
+    }
+
+    // Step 2: Genius international/romanized lookup
+    if let Some((gt, ga)) = query_genius_english_meta(&out_title, &out_artist) {
+        if needs_title_translation(&out_title)
+            && let Some(t) = gt
+        {
+            out_title = t;
+        }
+        if needs_title_translation(&out_artist)
+            && let Some(a) = ga
+        {
+            out_artist = a;
+        }
+    }
+
+    // Step 3: iTunes US storefront
+    if (needs_title_translation(&out_title) || needs_title_translation(&out_artist))
+        && let Some((it_t, it_a)) = query_itunes_us_english(&out_title, &out_artist)
+    {
+        if needs_title_translation(&out_title)
+            && let Some(t) = it_t
+        {
+            out_title = t;
+        }
+        if needs_title_translation(&out_artist)
+            && let Some(a) = it_a
+        {
+            out_artist = a;
+        }
+    }
+
+    // Step 4: Ollama fallback for known YouTube/anime/Vocaloid English/romaji titles
+    if (needs_title_translation(&out_title) || needs_title_translation(&out_artist)) && use_ollama {
+        let prompt = format!(
+            "Provide the official English or well-known romaji YouTube title for this Japanese/Korean song, and the romanized artist name. Reply strictly as JSON: {{\"title\":\"...\",\"artist\":\"...\"}}\nOriginal title: {out_title}\nOriginal artist: {out_artist}"
+        );
+        if let Ok(Some((llm_t, llm_a))) = run_ollama_json(&prompt, ollama_model) {
+            if needs_title_translation(&out_title)
+                && !llm_t.is_empty()
+                && !llm_t.eq_ignore_ascii_case(out_title.trim())
+            {
+                out_title = format!("{llm_t} ({})", strip_all_parens(&out_title));
+            }
+            if needs_title_translation(&out_artist) && !llm_a.is_empty() {
+                out_artist = llm_a;
+            }
+        }
+    }
+
+    // Step 5: MyMemory English translation fallback
+    if needs_title_translation(&out_title) {
+        let clean_t = strip_all_parens(&out_title);
+        let src = cjk_source_lang(&clean_t, detected_lang);
+        if let Some(tr) = translate_text_mymemory(&clean_t, src, "en") {
+            out_title = format!("{tr} ({clean_t})");
+        }
+    }
+    if needs_title_translation(&out_artist) {
+        let clean_a = strip_all_parens(&out_artist);
+        let src = cjk_source_lang(&clean_a, detected_lang);
+        if let Some(tr) = translate_text_mymemory(&clean_a, src, "en") {
+            out_artist = tr;
+        }
+    }
+
+    (out_title, out_artist)
 }
 
 /// Compare short live-sung transcript against full song lyrics using character trigram
@@ -1103,5 +1438,19 @@ mod tests {
         let url = build_browser_search_url("沈むように溶けてゆくように", "ja");
         assert!(url.starts_with("https://www.google.com/search?q="));
         assert!(url.contains("%E6%AD%8C%E8%A9%9E")); // 歌詞
+    }
+
+    #[test]
+    fn skips_retranslating_already_annotated_titles() {
+        assert!(needs_title_translation("プロポーズ"));
+        assert!(needs_title_translation("なとり"));
+        assert!(!needs_title_translation("Propose (プロポーズ)"));
+        assert!(!needs_title_translation("平行線 (Parallel Line / Heikousen)"));
+        assert!(!needs_title_translation("COQUETA"));
+        assert_eq!(
+            format_english_preferred_title("ブリキノダンス (Buriki no Dance)"),
+            "Buriki no Dance (ブリキノダンス)"
+        );
+        assert_eq!(format_english_preferred_artist("ハチ (HACHI)"), "HACHI");
     }
 }

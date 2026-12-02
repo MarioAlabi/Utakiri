@@ -21,6 +21,7 @@ Herramienta ligera en **Rust** con IA local para separar automáticamente las ca
   - Pistas de audio individuales con metadatos (`.m4a`, `.flac`, `.mp3`).
   - Un solo video **Singing Cut** (sin charlas) con capítulos incrustados + archivo de capítulos para YouTube.
 - **Interfaz bilingüe:** Español / Inglés.
+- **Modo CLI para scripts e IA (`utakiri cli`):** ejecuta detección, transcripción, exportación y descarga de modelos sin ventana gráfica, con manifiestos JSON editables. Consulta la guía completa en [docs/CLI.md](docs/CLI.md).
 
 ## Requisitos en runtime
 - `ffmpeg`, `ffprobe`, `ffplay` accesibles en `PATH` (en el paquete **Flatpak** ya vienen incluidos dentro del runtime `org.freedesktop.Platform 25.08`).

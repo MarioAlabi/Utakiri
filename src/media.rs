@@ -577,28 +577,18 @@ where
                 on_progress(idx + 1, total, out_file.display().to_string());
 
                 let mut cmd = bg_command("ffmpeg");
-                cmd.args(["-v", "error", "-y"]);
-                if cfg.fast_stream_copy {
-                    cmd.args([
-                        "-ss",
-                        &format!("{:.3}", seg.start_secs),
-                        "-to",
-                        &format!("{:.3}", seg.end_secs),
-                        "-i",
-                    ])
-                    .arg(&media.path)
-                    .args(["-c", "copy", "-avoid_negative_ts", "make_zero"]);
-                } else {
-                    cmd.args([
-                        "-ss",
-                        &format!("{:.3}", seg.start_secs),
-                        "-to",
-                        &format!("{:.3}", seg.end_secs),
-                        "-i",
-                    ])
-                    .arg(&media.path)
-                    .args(["-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-c:a", "aac", "-b:a", "192k"]);
-                }
+                cmd.args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-ss",
+                    &format!("{:.3}", seg.start_secs),
+                    "-to",
+                    &format!("{:.3}", seg.end_secs),
+                    "-i",
+                ])
+                .arg(&media.path);
+                append_video_clip_args(&mut cmd, cfg, media.has_video);
                 add_metadata_args(&mut cmd, seg, cfg, ui_lang, idx + 1);
                 cmd.arg(&out_file);
 
@@ -682,13 +672,7 @@ where
                     "-i",
                 ])
                 .arg(&media.path);
-                if cfg.fast_stream_copy {
-                    cmd.args(["-c", "copy", "-avoid_negative_ts", "make_zero"]);
-                } else if media.has_video {
-                    cmd.args(["-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-c:a", "aac", "-b:a", "192k"]);
-                } else {
-                    cmd.args(["-vn", "-c:a", "aac", "-b:a", "256k"]);
-                }
+                append_video_clip_args(&mut cmd, cfg, media.has_video);
                 cmd.arg(&part);
                 run_ffmpeg(cmd, &part)?;
 
@@ -722,6 +706,38 @@ where
     }
 
     Ok(created)
+}
+
+fn append_video_clip_args(cmd: &mut Command, cfg: &ExportConfig, has_video: bool) {
+    let rot_vf = if has_video {
+        cfg.video_rotation.ffmpeg_filter()
+    } else {
+        None
+    };
+
+    if cfg.fast_stream_copy && rot_vf.is_none() {
+        cmd.args(["-c", "copy", "-avoid_negative_ts", "make_zero"]);
+    } else if has_video {
+        if let Some(vf) = rot_vf {
+            cmd.args(["-vf", vf]);
+        }
+        cmd.args([
+            "-c:v",
+            "libx264",
+            "-crf",
+            "18",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+        ]);
+    } else {
+        cmd.args(["-vn", "-c:a", "aac", "-b:a", "256k"]);
+    }
 }
 
 fn add_metadata_args(

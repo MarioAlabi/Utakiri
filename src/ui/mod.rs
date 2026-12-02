@@ -2,17 +2,13 @@ pub mod export_panel;
 pub mod model_manager;
 pub mod timeline;
 
-use crate::ai::identifier::{
-    build_browser_search_url, clean_transcript, identify_from_lyrics, identify_from_spoken_intro,
-    save_to_repertoire,
-};
+use crate::ai::identifier::{build_browser_search_url, save_to_repertoire, translate_song_metadata};
 use crate::ai::segmenter::detect_song_segments_from_cache;
-use crate::ai::vocal_sep::isolate_vocals_to_16k;
-use crate::ai::whisper::WhisperEngine;
+use crate::ai::{IdentifyEvent, apply_identification_result, identify_segments_batch};
 use crate::i18n::strings;
 use crate::media::{
-    export_segments, extract_mono_16k_cached, extract_stereo_44k_window, fetch_vod_with_ytdlp,
-    format_song_label, guess_date_from_filename, probe_media, read_pcm_16k_window,
+    export_segments, extract_mono_16k_cached, fetch_vod_with_ytdlp, format_song_label,
+    guess_date_from_filename, probe_media,
 };
 use crate::models::{
     DownloadProgress, download_model, is_model_installed, load_settings, save_settings,
@@ -27,11 +23,11 @@ use crate::ui::model_manager::{ActiveDownload, ModelManagerAction, draw_model_ma
 use crate::ui::timeline::{TimelineAction, TimelineState, draw_timeline};
 use crate::video::VideoPlayer;
 use eframe::egui;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Messages sent from background worker threads back to the UI thread.
 enum WorkerMsg {
@@ -51,6 +47,13 @@ enum WorkerMsg {
         detected_lang: String,
         candidates: Vec<crate::types::TrackCandidate>,
         status: IdStatus,
+        translated_title: Option<String>,
+        translated_artist: Option<String>,
+    },
+    TitleTranslated {
+        segment_id: u64,
+        title: String,
+        artist: String,
     },
     IdentifyBatchDone,
     DownloadProgress(DownloadProgress),
@@ -94,6 +97,8 @@ impl UtakiriApp {
         let settings = load_settings();
         let (tx, rx) = mpsc::channel();
         let status_text = strings(settings.ui_lang).status_ready.to_string();
+        let mut player = VideoPlayer::default();
+        player.rotation = settings.export.video_rotation;
 
         Self {
             settings,
@@ -104,7 +109,7 @@ impl UtakiriApp {
             segments: Vec::new(),
             selected_idx: None,
             timeline: TimelineState::default(),
-            player: VideoPlayer::default(),
+            player,
             url_input: String::new(),
             start_edit: String::new(),
             end_edit: String::new(),
@@ -285,214 +290,101 @@ impl UtakiriApp {
 
         self.is_busy = true;
         self.busy_fraction = 0.05;
-        self.status_text = "Loading Whisper ONNX model...".to_string();
+        self.status_text = "Loading Whisper model...".to_string();
 
         let cfg = self.settings.detection.clone();
         let tx = self.tx.clone();
 
         spawn_worker(tx, move |tx| {
-            let mut engine = match WhisperEngine::load(cfg.whisper_model) {
-                Ok(e) => e,
-                Err(e) => {
-                    let _ = tx.send(WorkerMsg::Error(e));
-                    return;
-                }
-            };
-
-            let total = jobs.len();
-            let use_kim = cfg.isolate_vocals && is_model_installed(ModelId::KimVocal2);
-
-            struct NetJob {
-                seg_id: u64,
-                transcript: String,
-                detected_lang: String,
-                intro_text: Option<(String, String)>,
-            }
-
-            let queue: Arc<Mutex<VecDeque<NetJob>>> = Arc::new(Mutex::new(VecDeque::new()));
-            let producer_done = Arc::new(AtomicBool::new(false));
-            let net_done_count = Arc::new(AtomicUsize::new(0));
-            let net_workers = 3_usize.min(total.max(1));
-            let mut handles = Vec::with_capacity(net_workers);
-
-            for _ in 0..net_workers {
-                let q = Arc::clone(&queue);
-                let p_done = Arc::clone(&producer_done);
-                let done_cnt = Arc::clone(&net_done_count);
-                let cfg_w = cfg.clone();
-                let tx_w = tx.clone();
-
-                handles.push(std::thread::spawn(move || {
-                    loop {
-                        let next_item = q.lock().ok().and_then(|mut l| l.pop_front());
-                        let Some(item) = next_item else {
-                            if p_done.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(25));
-                            continue;
-                        };
-
-                        let (mut candidates, mut status) = identify_from_lyrics(
-                            &item.transcript,
-                            &item.detected_lang,
-                            cfg_w.use_lrclib,
-                            cfg_w.use_ollama,
-                            &cfg_w.ollama_model,
-                        );
-                        let mut full_transcript = item.transcript;
-
-                        if status == IdStatus::Unidentified
-                            && let Some((intro_txt, intro_lang)) = item.intro_text
-                        {
-                            let (intro_cands, intro_status) = identify_from_spoken_intro(
-                                &intro_txt,
-                                &intro_lang,
-                                cfg_w.use_lrclib,
-                                cfg_w.use_ollama,
-                                &cfg_w.ollama_model,
-                            );
-                            if !intro_txt.trim().is_empty() {
-                                full_transcript = format!("{full_transcript}\n[Intro]: {intro_txt}");
-                            }
-                            if !intro_cands.is_empty() {
-                                candidates = intro_cands;
-                                status = intro_status;
-                            }
-                        }
-
-                        let _ = tx_w.send(WorkerMsg::SegmentIdentified {
-                            segment_id: item.seg_id,
-                            transcript: full_transcript,
-                            detected_lang: item.detected_lang,
+            let tx_ev = tx.clone();
+            let res = identify_segments_batch(
+                &media.path,
+                &cache_path,
+                &jobs,
+                &cfg,
+                move |ev| match ev {
+                    IdentifyEvent::Progress { fraction, text } => {
+                        let _ = tx_ev.send(WorkerMsg::Progress { fraction, text });
+                    }
+                    IdentifyEvent::SegmentIdentified {
+                        segment_id,
+                        transcript,
+                        detected_lang,
+                        candidates,
+                        status,
+                        translated_title,
+                        translated_artist,
+                    } => {
+                        let _ = tx_ev.send(WorkerMsg::SegmentIdentified {
+                            segment_id,
+                            transcript,
+                            detected_lang,
                             candidates,
                             status,
-                        });
-
-                        let completed = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
-                        let _ = tx_w.send(WorkerMsg::Progress {
-                            fraction: (completed as f32 / total as f32).clamp(0.05, 1.0),
-                            text: format!("Identified {completed}/{total} songs..."),
+                            translated_title,
+                            translated_artist,
                         });
                     }
-                }));
+                },
+            );
+            if let Err(e) = res {
+                let _ = tx.send(WorkerMsg::Error(e));
+                return;
             }
+            let _ = tx.send(WorkerMsg::IdentifyBatchDone);
+        });
+    }
 
-            let load_window = |start: f64, dur: f64| -> Vec<f32> {
-                if use_kim {
-                    match extract_stereo_44k_window(&media.path, start, dur)
-                        .and_then(|(l, r)| isolate_vocals_to_16k(&l, &r))
-                    {
-                        Ok(vocals) if !vocals.is_empty() => vocals,
-                        _ => read_pcm_16k_window(&cache_path, start, dur).unwrap_or_default(),
-                    }
-                } else {
-                    read_pcm_16k_window(&cache_path, start, dur).unwrap_or_default()
+    fn run_translate_titles(&mut self) {
+        if self.is_busy || self.segments.is_empty() {
+            return;
+        }
+        let jobs: Vec<(u64, String, String, String)> = self
+            .segments
+            .iter()
+            .filter(|s| !s.title.trim().is_empty() || !s.artist.trim().is_empty())
+            .map(|s| {
+                (
+                    s.id,
+                    s.title.clone(),
+                    s.artist.clone(),
+                    s.detected_lang.clone(),
+                )
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+
+        self.is_busy = true;
+        self.busy_fraction = 0.05;
+        self.status_text = "Resolving English/international song titles...".to_string();
+
+        let use_ollama = self.settings.detection.use_ollama;
+        let ollama_model = self.settings.detection.ollama_model.clone();
+        let tx = self.tx.clone();
+
+        spawn_worker(tx, move |tx| {
+            let total = jobs.len();
+            for (idx, (id, title, artist, lang)) in jobs.into_iter().enumerate() {
+                let (tt, ta) = translate_song_metadata(
+                    &title,
+                    &artist,
+                    &lang,
+                    use_ollama,
+                    &ollama_model,
+                );
+                if tt != title || ta != artist {
+                    let _ = tx.send(WorkerMsg::TitleTranslated {
+                        segment_id: id,
+                        title: tt,
+                        artist: ta,
+                    });
                 }
-            };
-
-            for (i, seg) in jobs.iter().enumerate() {
                 let _ = tx.send(WorkerMsg::Progress {
-                    fraction: ((i as f32 + 0.1) / total as f32).min(0.95),
-                    text: format!(
-                        "Transcribing song {}/{} [{}]...",
-                        i + 1,
-                        total,
-                        engine.backend_label
-                    ),
+                    fraction: ((idx + 1) as f32 / total as f32).clamp(0.05, 1.0),
+                    text: format!("Translated {}/{total} titles...", idx + 1),
                 });
-
-                let probe_start = (seg.start_secs + cfg.lyric_probe_offset_secs)
-                    .min((seg.end_secs - 10.0).max(seg.start_secs));
-                let probe_dur = (seg.end_secs - probe_start).clamp(8.0, 30.0);
-                let win1 = load_window(probe_start, probe_dur);
-
-                let mut chosen = engine.transcribe_window(&win1, cfg.language_hint);
-
-                // Enrich with a second chorus window (~55s in) when the song is long enough,
-                // either to recover short/empty intros or to disambiguate via full LRCLIB lyrics.
-                if let Ok(res1) = chosen.as_ref().cloned() {
-                    let c1 = clean_transcript(&res1.text);
-                    if seg.duration_secs() >= 85.0 && (c1.chars().count() < 50 || cfg.use_lrclib) {
-                        let probe2_start =
-                            (seg.start_secs + 55.0).min((seg.end_secs - 12.0).max(seg.start_secs));
-                        if (probe2_start - probe_start).abs() >= 12.0 {
-                            let probe2_dur = (seg.end_secs - probe2_start).clamp(10.0, 30.0);
-                            let win2 = load_window(probe2_start, probe2_dur);
-                            if let Ok(res2) = engine.transcribe_window(&win2, cfg.language_hint) {
-                                let c2 = clean_transcript(&res2.text);
-                                if !c2.is_empty() {
-                                    let combined_text = if c1.is_empty() {
-                                        res2.text.clone()
-                                    } else {
-                                        format!("{}\n{}", res1.text.trim(), res2.text.trim())
-                                    };
-                                    let has_cjk = |s: &str| {
-                                        s.chars().any(|c| {
-                                            ('\u{3040}'..='\u{30FF}').contains(&c)
-                                                || ('\u{4E00}'..='\u{9FFF}').contains(&c)
-                                                || ('\u{AC00}'..='\u{D7AF}').contains(&c)
-                                        })
-                                    };
-                                    let lang = if (has_cjk(&c2) && !has_cjk(&c1))
-                                        || (has_cjk(&c2) == has_cjk(&c1)
-                                            && c2.chars().count() > c1.chars().count())
-                                    {
-                                        res2.detected_lang
-                                    } else {
-                                        res1.detected_lang
-                                    };
-                                    chosen = Ok(crate::ai::whisper::WhisperResult {
-                                        text: combined_text,
-                                        detected_lang: lang,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-
-                match chosen {
-                    Ok(res) => {
-                        // Transcribe 12s pre-song intro if lyrics look sparse so network threads can use it
-                        let intro_text = if clean_transcript(&res.text).chars().count() < 14
-                            && seg.start_secs >= 4.0
-                        {
-                            let intro_start = (seg.start_secs - 12.0).max(0.0);
-                            let intro_dur = seg.start_secs - intro_start;
-                            read_pcm_16k_window(&cache_path, intro_start, intro_dur)
-                                .ok()
-                                .and_then(|pcm| engine.transcribe_window(&pcm, cfg.language_hint).ok())
-                                .map(|ir| (ir.text, ir.detected_lang))
-                        } else {
-                            None
-                        };
-
-                        if let Ok(mut q) = queue.lock() {
-                            q.push_back(NetJob {
-                                seg_id: seg.id,
-                                transcript: res.text,
-                                detected_lang: res.detected_lang,
-                                intro_text,
-                            });
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(WorkerMsg::SegmentIdentified {
-                            segment_id: seg.id,
-                            transcript: format!("[Error: {e}]"),
-                            detected_lang: String::new(),
-                            candidates: Vec::new(),
-                            status: IdStatus::Unidentified,
-                        });
-                        net_done_count.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-
-            producer_done.store(true, Ordering::Relaxed);
-            for h in handles {
-                let _ = h.join();
             }
             let _ = tx.send(WorkerMsg::IdentifyBatchDone);
         });
@@ -580,6 +472,7 @@ impl UtakiriApp {
                     self.selected_idx = None;
                     self.timeline = TimelineState::default();
                     self.player.reset(dur);
+                    self.player.rotation = self.settings.export.video_rotation;
                     if has_vid {
                         self.player.request_scrub_frame(&path, 0.0);
                     }
@@ -609,25 +502,29 @@ impl UtakiriApp {
                     detected_lang,
                     candidates,
                     status,
+                    translated_title,
+                    translated_artist,
                 } => {
                     if let Some(seg) = self.segments.iter_mut().find(|s| s.id == segment_id) {
-                        seg.transcript = transcript;
-                        seg.detected_lang = detected_lang.to_uppercase();
-                        if let Some(top) = candidates.first() {
-                            seg.title = top.title.clone();
-                            seg.artist = top.artist.clone();
-                            seg.id_confidence = top.score;
-                            if top.score >= 0.75 && top.source.contains("LRCLIB") {
-                                save_to_repertoire(
-                                    &top.title,
-                                    &top.artist,
-                                    &seg.detected_lang,
-                                    &seg.transcript,
-                                );
-                            }
-                        }
-                        seg.candidates = candidates;
-                        seg.id_status = status;
+                        apply_identification_result(
+                            seg,
+                            transcript,
+                            detected_lang,
+                            candidates,
+                            status,
+                            translated_title,
+                            translated_artist,
+                        );
+                    }
+                }
+                WorkerMsg::TitleTranslated {
+                    segment_id,
+                    title,
+                    artist,
+                } => {
+                    if let Some(seg) = self.segments.iter_mut().find(|s| s.id == segment_id) {
+                        seg.title = title;
+                        seg.artist = artist;
                     }
                 }
                 WorkerMsg::IdentifyBatchDone => {
@@ -895,8 +792,12 @@ impl eframe::App for UtakiriApp {
                 });
             });
 
-        // Main Studio Workspace
+        // Main Studio Workspace (scrollable vertically for standard 1080p/laptop heights)
         egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("workspace_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
             // 1. Video Preview + Transport + Waveform Timeline card
             card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1003,11 +904,33 @@ impl eframe::App for UtakiriApp {
                                     }
                                 }
                             });
-                            ui.label(
-                                egui::RichText::new(s.transport_hint)
-                                    .size(10.5)
-                                    .color(Palette::TEXT_MUTED),
-                            );
+                            ui.horizontal(|ui| {
+                                let rot = self.settings.export.video_rotation;
+                                let rot_lbl = format!("↻ {}", rot.label());
+                                let rot_btn = egui::Button::new(
+                                    egui::RichText::new(rot_lbl).size(11.0).strong(),
+                                )
+                                .fill(if rot != crate::types::VideoRotation::Deg0 {
+                                    Palette::ACCENT_INDIGO
+                                } else {
+                                    Palette::BG_CARD_ALT
+                                });
+                                if ui
+                                    .add_enabled(media.has_video, rot_btn)
+                                    .on_hover_text(s.video_rotation)
+                                    .clicked()
+                                {
+                                    let next_rot = rot.next();
+                                    self.settings.export.video_rotation = next_rot;
+                                    save_settings(&self.settings);
+                                    self.player.set_rotation(&media.path, media.has_video, next_rot);
+                                }
+                                ui.label(
+                                    egui::RichText::new(s.transport_hint)
+                                        .size(10.5)
+                                        .color(Palette::TEXT_MUTED),
+                                );
+                            });
                         }
                     });
 
@@ -1072,6 +995,7 @@ impl eframe::App for UtakiriApp {
                                 .strong()
                                 .size(14.0),
                             );
+                            let mut trigger_translate = false;
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -1113,14 +1037,26 @@ impl eframe::App for UtakiriApp {
                                         self.selected_idx = Some(self.segments.len() - 1);
                                         self.sync_time_inputs();
                                     }
+                                    if ui
+                                        .add_enabled(
+                                            !self.is_busy && !self.segments.is_empty(),
+                                            egui::Button::new(s.translate_btn),
+                                        )
+                                        .clicked()
+                                    {
+                                        trigger_translate = true;
+                                    }
                                 },
                             );
+                            if trigger_translate {
+                                self.run_translate_titles();
+                            }
                         });
                         ui.add_space(4.0);
 
                         egui::ScrollArea::vertical()
                             .id_salt("tracks_scroll")
-                            .max_height(265.0)
+                            .max_height(215.0)
                             .show(ui, |ui| {
                                 if self.segments.is_empty() {
                                     ui.label(
@@ -1287,6 +1223,12 @@ impl eframe::App for UtakiriApp {
                                     .checkbox(&mut self.settings.detection.use_ollama, s.use_ollama)
                                     .changed();
                             });
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.settings.detection.translate_titles,
+                                    s.translate_titles,
+                                )
+                                .changed();
 
                             if self.settings.detection.use_ollama {
                                 ui.horizontal(|ui| {
@@ -1651,6 +1593,7 @@ impl eframe::App for UtakiriApp {
 
                             ui.add_space(8.0);
 
+                            let prev_rot = self.settings.export.video_rotation;
                             match draw_export_panel(
                                 ui,
                                 s,
@@ -1673,9 +1616,22 @@ impl eframe::App for UtakiriApp {
                                 }
                                 ExportAction::None => {}
                             }
+                            if self.settings.export.video_rotation != prev_rot {
+                                save_settings(&self.settings);
+                                if let Some(media) = &self.media {
+                                    self.player.set_rotation(
+                                        &media.path,
+                                        media.has_video,
+                                        self.settings.export.video_rotation,
+                                    );
+                                } else {
+                                    self.player.rotation = self.settings.export.video_rotation;
+                                }
+                            }
                         });
                 });
             });
+                });
         });
 
         // Model Manager Modal

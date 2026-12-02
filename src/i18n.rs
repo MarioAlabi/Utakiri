@@ -73,6 +73,9 @@ pub struct Strings {
     pub style_full_cover: &'static str,
     pub style_title_only: &'static str,
     pub bundle_name: &'static str,
+    pub translate_titles: &'static str,
+    pub translate_btn: &'static str,
+    pub video_rotation: &'static str,
 }
 
 const ES: Strings = Strings {
@@ -147,6 +150,9 @@ const ES: Strings = Strings {
     style_full_cover: "Título (Artista) - Cover de Cantante",
     style_title_only: "Solo Título",
     bundle_name: "Nombre del directo",
+    translate_titles: "Preferir nombres en inglés/romaji (JA/KO)",
+    translate_btn: "En inglés",
+    video_rotation: "Rotar video",
 };
 
 const EN: Strings = Strings {
@@ -221,6 +227,9 @@ const EN: Strings = Strings {
     style_full_cover: "Title (Artist) - Cover by Singer",
     style_title_only: "Title only",
     bundle_name: "Stream / file name",
+    translate_titles: "Prefer English/romaji titles (JA/KO)",
+    translate_btn: "English",
+    video_rotation: "Rotate video",
 };
 
 pub fn strings(lang: UiLang) -> &'static Strings {

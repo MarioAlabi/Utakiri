@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="0.1.0"
+VERSION="0.1.1"
 RELEASE="1"
 RPM_TOP="/tmp/utakiri-rpmbuild"
 OUT_RPM="$ROOT_DIR/releases/Utakiri-x86_64.rpm"
@@ -38,11 +38,15 @@ rm -rf %{buildroot}
 install -Dm755 "${ROOT_DIR}/target/release/utakiri" "%{buildroot}/usr/bin/utakiri"
 install -Dm644 "${ROOT_DIR}/packaging/utakiri.desktop" "%{buildroot}/usr/share/applications/utakiri.desktop"
 install -Dm644 "${ROOT_DIR}/packaging/utakiri.png" "%{buildroot}/usr/share/icons/hicolor/512x512/apps/utakiri.png"
+install -Dm644 "${ROOT_DIR}/packaging/utakiri-256.png" "%{buildroot}/usr/share/icons/hicolor/256x256/apps/utakiri.png"
+install -Dm644 "${ROOT_DIR}/packaging/utakiri-128.png" "%{buildroot}/usr/share/icons/hicolor/128x128/apps/utakiri.png"
 
 %files
 /usr/bin/utakiri
 /usr/share/applications/utakiri.desktop
 /usr/share/icons/hicolor/512x512/apps/utakiri.png
+/usr/share/icons/hicolor/256x256/apps/utakiri.png
+/usr/share/icons/hicolor/128x128/apps/utakiri.png
 EOF
 
 rpmbuild -bb --define "_topdir $RPM_TOP" --target x86_64 "$RPM_TOP/SPECS/utakiri.spec"

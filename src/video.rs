@@ -1,4 +1,5 @@
 use crate::media::{AudioPreview, bg_command};
+use crate::types::VideoRotation;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ pub struct VideoPlayer {
     texture: Option<TextureHandle>,
     audio: AudioPreview,
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
-    pending_scrub: Arc<Mutex<Option<(PathBuf, f64, u64)>>>,
+    pending_scrub: Arc<Mutex<Option<(PathBuf, f64, u64, VideoRotation)>>>,
     scrub_worker_started: bool,
 
     playback_stop: Arc<AtomicBool>,
@@ -31,6 +32,7 @@ pub struct VideoPlayer {
 
     pub is_playing: bool,
     pub speed: f32, // -4.0, -2.0, -1.0, 1.0, 2.0, 4.0
+    pub rotation: VideoRotation,
     pub playhead_secs: f64,
     play_anchor_secs: f64,
     play_anchor_time: Option<Instant>,
@@ -51,6 +53,7 @@ impl Default for VideoPlayer {
             gen_counter: Arc::new(AtomicU64::new(0)),
             is_playing: false,
             speed: 1.0,
+            rotation: VideoRotation::Deg0,
             playhead_secs: 0.0,
             play_anchor_secs: 0.0,
             play_anchor_time: None,
@@ -85,6 +88,24 @@ impl VideoPlayer {
         {
             let _ = child.kill();
             let _ = child.wait();
+        }
+    }
+
+    /// Change preview rotation and refresh the video frame or playback immediately.
+    pub fn set_rotation(&mut self, path: &Path, has_video: bool, rotation: VideoRotation) {
+        if self.rotation == rotation {
+            return;
+        }
+        self.rotation = rotation;
+        if !has_video {
+            return;
+        }
+        if self.is_playing {
+            let spd = self.speed;
+            let stop_at = self.stop_at_secs;
+            self.start_playback(path, has_video, self.playhead_secs, stop_at, spd);
+        } else {
+            self.request_scrub_frame(path, self.playhead_secs);
         }
     }
 
@@ -191,7 +212,7 @@ impl VideoPlayer {
         self.ensure_scrub_worker();
         let epoch = self.gen_counter.load(Ordering::Relaxed);
         if let Ok(mut lock) = self.pending_scrub.lock() {
-            *lock = Some((path.to_path_buf(), secs.max(0.0), epoch));
+            *lock = Some((path.to_path_buf(), secs.max(0.0), epoch, self.rotation));
         }
     }
 
@@ -206,8 +227,8 @@ impl VideoPlayer {
 
         std::thread::spawn(move || loop {
             let job = pending.lock().ok().and_then(|mut l| l.take());
-            if let Some((path, secs, epoch)) = job {
-                if let Some(rgba) = decode_single_frame(&path, secs)
+            if let Some((path, secs, epoch, rot)) = job {
+                if let Some(rgba) = decode_single_frame(&path, secs, rot)
                     && epoch == gen_counter.load(Ordering::Relaxed)
                     && let Ok(mut out) = latest.lock()
                 {
@@ -224,10 +245,15 @@ impl VideoPlayer {
         let latest = Arc::clone(&self.latest_frame);
         let child_slot = Arc::clone(&self.playback_child);
         let gen_counter = Arc::clone(&self.gen_counter);
+        let rot = self.rotation;
 
         std::thread::spawn(move || {
+            let rot_prefix = rot
+                .ffmpeg_filter()
+                .map(|f| format!("{f},"))
+                .unwrap_or_default();
             let vf = format!(
-                "setpts=PTS/{speed:.3},fps={STREAM_FPS:.1},scale={PREVIEW_W}:{PREVIEW_H}:force_original_aspect_ratio=decrease,pad={PREVIEW_W}:{PREVIEW_H}:(ow-iw)/2:(oh-ih)/2:color=#0D0F16"
+                "{rot_prefix}setpts=PTS/{speed:.3},fps={STREAM_FPS:.1},scale={PREVIEW_W}:{PREVIEW_H}:force_original_aspect_ratio=decrease,pad={PREVIEW_W}:{PREVIEW_H}:(ow-iw)/2:(oh-ih)/2:color=#0D0F16"
             );
             let Ok(mut child) = bg_command("ffmpeg")
                 .args(["-v", "error", "-ss", &format!("{start_secs:.3}"), "-i"])
@@ -290,6 +316,7 @@ impl VideoPlayer {
         let stop_flag = Arc::clone(&self.playback_stop);
         let latest = Arc::clone(&self.latest_frame);
         let gen_counter = Arc::clone(&self.gen_counter);
+        let rot = self.rotation;
 
         std::thread::spawn(move || {
             let started = Instant::now();
@@ -297,7 +324,7 @@ impl VideoPlayer {
                 && epoch == gen_counter.load(Ordering::Relaxed)
             {
                 let t = (start_secs + started.elapsed().as_secs_f64() * speed as f64).max(0.0);
-                if let Some(rgba) = decode_single_frame(&path, t)
+                if let Some(rgba) = decode_single_frame(&path, t, rot)
                     && epoch == gen_counter.load(Ordering::Relaxed)
                     && let Ok(mut out) = latest.lock()
                 {
@@ -318,9 +345,13 @@ impl Drop for VideoPlayer {
     }
 }
 
-fn decode_single_frame(path: &Path, secs: f64) -> Option<Vec<u8>> {
+fn decode_single_frame(path: &Path, secs: f64, rot: VideoRotation) -> Option<Vec<u8>> {
+    let rot_prefix = rot
+        .ffmpeg_filter()
+        .map(|f| format!("{f},"))
+        .unwrap_or_default();
     let vf = format!(
-        "scale={PREVIEW_W}:{PREVIEW_H}:force_original_aspect_ratio=decrease,pad={PREVIEW_W}:{PREVIEW_H}:(ow-iw)/2:(oh-ih)/2:color=#0D0F16"
+        "{rot_prefix}scale={PREVIEW_W}:{PREVIEW_H}:force_original_aspect_ratio=decrease,pad={PREVIEW_W}:{PREVIEW_H}:(ow-iw)/2:(oh-ih)/2:color=#0D0F16"
     );
     let out = bg_command("ffmpeg")
         .args(["-v", "error", "-ss", &format!("{secs:.3}"), "-i"])

@@ -1,7 +1,9 @@
 use crate::i18n::Strings;
 use crate::media::{build_youtube_chapters, format_song_label};
 use crate::theme::{Palette, card_frame};
-use crate::types::{AudioExportFormat, ExportConfig, ExportMode, NamingStyle, SongSegment, UiLang};
+use crate::types::{
+    AudioExportFormat, ExportConfig, ExportMode, NamingStyle, SongSegment, UiLang, VideoRotation,
+};
 use eframe::egui;
 
 pub enum ExportAction {
@@ -32,13 +34,18 @@ pub fn draw_export_panel(
         );
 
         let mut chapters = build_youtube_chapters(segments, cfg, ui_lang);
-        ui.add(
-            egui::TextEdit::multiline(&mut chapters)
-                .desired_rows(5)
-                .desired_width(f32::INFINITY)
-                .font(egui::TextStyle::Monospace)
-                .interactive(false),
-        );
+        egui::ScrollArea::vertical()
+            .id_salt("chapters_scroll")
+            .max_height(115.0)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut chapters)
+                        .desired_rows(5)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace)
+                        .interactive(false),
+                );
+            });
 
         ui.horizontal(|ui| {
             let show_copied = copied_timer
@@ -165,7 +172,17 @@ pub fn draw_export_panel(
 
         match cfg.mode {
             ExportMode::IndividualVideoClips | ExportMode::SingleSingingCutVideo => {
-                ui.checkbox(&mut cfg.fast_stream_copy, s.fast_copy);
+                ui.horizontal(|ui| {
+                    ui.label(s.video_rotation);
+                    for rot in VideoRotation::ALL {
+                        ui.selectable_value(&mut cfg.video_rotation, rot, rot.label());
+                    }
+                });
+                let rotating = cfg.video_rotation != VideoRotation::Deg0;
+                ui.add_enabled(
+                    !rotating,
+                    egui::Checkbox::new(&mut cfg.fast_stream_copy, s.fast_copy),
+                );
             }
             ExportMode::IndividualAudioTracks => {
                 ui.horizontal(|ui| {

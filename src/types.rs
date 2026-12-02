@@ -176,6 +176,8 @@ pub struct DetectionConfig {
     pub use_ollama: bool,
     /// Ollama model name if enabled.
     pub ollama_model: String,
+    /// Translate / annotate Japanese & Korean song titles into UI language (ES/EN).
+    pub translate_titles: bool,
 }
 
 impl Default for DetectionConfig {
@@ -193,6 +195,7 @@ impl Default for DetectionConfig {
             use_lrclib: true,
             use_ollama: false,
             ollama_model: "qwen2.5:14b".to_string(),
+            translate_titles: true,
         }
     }
 }
@@ -209,6 +212,57 @@ pub enum NamingStyle {
     TitleArtistCoverBy,
     /// `Title` only
     TitleOnly,
+}
+
+/// Video orientation / clockwise rotation applied to live preview & exported video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VideoRotation {
+    #[default]
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+impl VideoRotation {
+    pub const ALL: [Self; 4] = [Self::Deg0, Self::Deg90, Self::Deg180, Self::Deg270];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Deg0 => Self::Deg90,
+            Self::Deg90 => Self::Deg180,
+            Self::Deg180 => Self::Deg270,
+            Self::Deg270 => Self::Deg0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Deg0 => "0°",
+            Self::Deg90 => "90° ↻",
+            Self::Deg180 => "180°",
+            Self::Deg270 => "90° ↺",
+        }
+    }
+
+    pub fn ffmpeg_filter(self) -> Option<&'static str> {
+        match self {
+            Self::Deg0 => None,
+            Self::Deg90 => Some("transpose=1"),
+            Self::Deg180 => Some("hflip,vflip"),
+            Self::Deg270 => Some("transpose=2"),
+        }
+    }
+
+    pub fn from_degrees(deg: i32) -> Result<Self, String> {
+        match ((deg % 360) + 360) % 360 {
+            0 => Ok(Self::Deg0),
+            90 => Ok(Self::Deg90),
+            180 => Ok(Self::Deg180),
+            270 => Ok(Self::Deg270),
+            _ => Err(format!("Invalid rotation '{deg}'. Valid: 0, 90, 180, 270")),
+        }
+    }
 }
 
 /// Output packaging mode for Utakiri exports.
@@ -271,6 +325,8 @@ pub struct ExportConfig {
     pub custom_bundle_name: String,
     /// How individual tracks and chapters are formatted.
     pub naming_style: NamingStyle,
+    /// Optional pixel rotation for portrait/sideways TikTok/phone recordings.
+    pub video_rotation: VideoRotation,
 }
 
 impl Default for ExportConfig {
@@ -290,6 +346,7 @@ impl Default for ExportConfig {
             stream_date: String::new(),
             custom_bundle_name: String::new(),
             naming_style: NamingStyle::TitleArtist,
+            video_rotation: VideoRotation::Deg0,
         }
     }
 }
