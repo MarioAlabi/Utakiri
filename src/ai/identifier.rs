@@ -93,17 +93,18 @@ pub fn identify_from_lyrics(
     let mut candidates = match_local_repertoire(match_basis);
 
     if use_online {
-        let queries = build_search_queries(match_basis);
+        let use_word_windows = !is_cjk_dominant && !has_cjk_or_hangul(match_basis);
+        let queries = build_search_queries(match_basis, use_word_windows);
         for query in &queries {
             if let Ok(mut lrclib_hits) = query_lrclib(query, match_basis) {
                 candidates.append(&mut lrclib_hits);
             }
         }
 
-        // Also query Genius lyric search (catches J-Pop / K-Pop / anime / Vocaloid missing in LRCLIB)
+        // Also query Genius lyric search (catches J-Pop / K-Pop / anime / Vocaloid / Latin missing in LRCLIB)
         let mut genius_votes: HashMap<(String, String), (usize, TrackCandidate)> = HashMap::new();
         let mut seq = 0_usize;
-        for query in queries.iter().take(4) {
+        for query in queries.iter().take(6) {
             if let Ok(hits) = query_genius_lyrics(query) {
                 for mut hit in hits {
                     if is_cjk_dominant
@@ -371,9 +372,67 @@ fn match_local_repertoire(cleaned_lyrics: &str) -> Vec<TrackCandidate> {
         .collect()
 }
 
-/// Build short high-precision phrases (8-12 chars / 3-4 words) plus mid/late windows
-/// so Whisper phonetic typos in long unspaced JA/KO strings don't break lyric search.
-fn build_search_queries(cleaned: &str) -> Vec<String> {
+/// Build search queries from a live transcript:
+/// - For space-separated languages (ES/EN), extract whole-word windows across intro/middle/chorus
+///   without cutting words in half.
+/// - For CJK/Hangul without spaces, extract short high-precision character windows.
+fn build_search_queries(cleaned: &str, use_word_windows: bool) -> Vec<String> {
+    if use_word_windows {
+        let words: Vec<String> = cleaned
+            .split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_string()
+            })
+            .filter(|w| !w.is_empty())
+            .collect();
+
+        if words.is_empty() {
+            return Vec::new();
+        }
+        if words.len() <= 6 {
+            let full = words.join(" ");
+            return if full.chars().count() >= 5 {
+                vec![full]
+            } else {
+                Vec::new()
+            };
+        }
+
+        let slice_words = |start: usize, count: usize| -> String {
+            words
+                .iter()
+                .skip(start)
+                .take(count)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        let len = words.len();
+        let mut starts = vec![
+            0,
+            (len / 5).max(3).min(len.saturating_sub(5)),
+            (len * 45 / 100).min(len.saturating_sub(5)),
+            (len * 70 / 100).min(len.saturating_sub(5)),
+            len.saturating_sub(6),
+        ];
+        if len >= 14 {
+            starts.push(len.saturating_sub(11));
+        }
+
+        let mut queries: Vec<String> = starts
+            .into_iter()
+            .map(|st| {
+                let count = if st >= len.saturating_sub(11) { 6 } else { 5 };
+                slice_words(st, count)
+            })
+            .filter(|q| q.chars().count() >= 8)
+            .collect();
+        queries.dedup();
+        return queries;
+    }
+
     let chars: Vec<char> = cleaned.chars().collect();
     let mut queries = Vec::new();
     let take_slice = |start: usize, len: usize| -> String {
@@ -396,6 +455,9 @@ fn build_search_queries(cleaned: &str) -> Vec<String> {
         queries.push(take_slice(mid.saturating_sub(6), 14));
         if chars.len() > 45 {
             queries.push(take_slice(chars.len() * 2 / 3, 14));
+        }
+        if chars.len() > 60 {
+            queries.push(take_slice(chars.len().saturating_sub(16), 16));
         }
     }
     queries.retain(|q| q.chars().count() >= 5);
@@ -664,6 +726,8 @@ fn is_editorial_genius_entry(title: &str, artist: &str) -> bool {
     if artist_l == "genius"
         || artist_l.starts_with("genius ")
         || artist_l.contains("translations")
+        || artist_l.contains("traducciones")
+        || artist_l.contains("traduction")
         || artist_l.contains("romanizations")
     {
         return true;
@@ -859,19 +923,77 @@ pub fn lyric_similarity(transcript: &str, full_lyrics: &str) -> f32 {
     let hits = q_grams.iter().filter(|g| d_grams.contains(*g)).count();
     let trigram_recall = hits as f32 / q_grams.len() as f32;
 
-    let q_head: String = q.chars().take(36).collect();
+    let is_cjk = has_cjk_or_hangul(transcript) || has_cjk_or_hangul(full_lyrics);
+    if is_cjk {
+        let q_head: String = q.chars().take(36).collect();
+        let mut best_line = 0.0_f32;
+        for line in full_lyrics.lines() {
+            let nl = normalize_for_match(line);
+            if nl.chars().count() >= 4 {
+                let sim = normalized_levenshtein(&q_head, &nl) as f32;
+                if sim > best_line {
+                    best_line = sim;
+                }
+            }
+        }
+        return (trigram_recall * 0.7 + best_line * 0.3).clamp(0.0, 1.0);
+    }
+
+    // Space-separated languages (ES/EN): require word-bigram overlap & sliding verse match
+    // so generic Spanish 3-letter substrings ("que", "nte", "por") don't falsely match unrelated songs.
+    let q_words = normalize_words(transcript);
+    let d_words = normalize_words(full_lyrics);
+    let word_bigram_recall = if q_words.len() >= 2 && d_words.len() >= 2 {
+        let d_bigrams: HashSet<(&str, &str)> = d_words
+            .windows(2)
+            .map(|w| (w[0].as_str(), w[1].as_str()))
+            .collect();
+        let q_bigrams: Vec<(&str, &str)> = q_words
+            .windows(2)
+            .map(|w| (w[0].as_str(), w[1].as_str()))
+            .collect();
+        let bg_hits = q_bigrams.iter().filter(|bg| d_bigrams.contains(*bg)).count();
+        bg_hits as f32 / q_bigrams.len() as f32
+    } else {
+        trigram_recall
+    };
+
+    // Check multiple 5- and 7-word windows across the transcript so spoken intros don't hide the chorus
+    let mut probes: Vec<String> = Vec::new();
+    for win in [5_usize, 7_usize] {
+        if q_words.len() >= win {
+            let step = (q_words.len() / 6).max(2);
+            for i in (0..=q_words.len() - win).step_by(step) {
+                probes.push(q_words[i..i + win].concat());
+            }
+            probes.push(q_words[q_words.len() - win..].concat());
+        }
+    }
+    if probes.is_empty() {
+        probes.push(q.chars().take(36).collect());
+    }
+
     let mut best_line = 0.0_f32;
     for line in full_lyrics.lines() {
         let nl = normalize_for_match(line);
-        if nl.chars().count() >= 4 {
-            let sim = normalized_levenshtein(&q_head, &nl) as f32;
-            if sim > best_line {
-                best_line = sim;
+        if nl.chars().count() >= 6 {
+            for p in &probes {
+                let sim = normalized_levenshtein(p, &nl) as f32;
+                if sim > best_line {
+                    best_line = sim;
+                }
             }
         }
     }
 
-    (trigram_recall * 0.7 + best_line * 0.3).clamp(0.0, 1.0)
+    (trigram_recall * 0.30 + word_bigram_recall * 0.45 + best_line * 0.25).clamp(0.0, 1.0)
+}
+
+fn normalize_words(s: &str) -> Vec<String> {
+    s.split_whitespace()
+        .map(normalize_for_match)
+        .filter(|w| !w.is_empty())
+        .collect()
 }
 
 fn normalize_for_match(s: &str) -> String {
@@ -949,6 +1071,27 @@ mod tests {
             "Genius Japan"
         ));
         assert!(!is_editorial_genius_entry("フライデー・ナイト", "なとり"));
+    }
+
+    #[test]
+    fn spanish_word_windows_and_bigram_similarity_disambiguate_coqueta() {
+        let heard = "¿Por qué empiezo tarde? Besando y viendo a las estrellas pregunté si en algún lugar esto se estaría repitiendo Si es que en otro mundo tal vez nos ganó el deseo O si solo fuimos un error del universo Coqueta, si me quieres solo di la neta";
+        let queries = build_search_queries(heard, true);
+        assert!(
+            queries.iter().all(|q| !q.ends_with("tamb") && !q.ends_with("co")),
+            "expected whole words only, got {queries:?}"
+        );
+        assert!(
+            queries.iter().any(|q| q.contains("Coqueta") || q.contains("neta")),
+            "expected chorus phrase in {queries:?}"
+        );
+
+        let coqueta = "Pensando y viendo las estrellas, pregunté\nSi en algún lugar esto se estaría repitiendo\nSi es que en otro mundo tal vez nos ganó el deseo\nO si solo fuimos un error del universo\nCoqueta, si me quieres, solo di la neta";
+        let te_bote = "Paso muchas noches pensándote\nYo no sé ni cómo ni cuándo fue\nBebé, yo te boté y te boté\nTe di banda y te solté, yo te solté";
+        let sim_coqueta = lyric_similarity(heard, coqueta);
+        let sim_te_bote = lyric_similarity(heard, te_bote);
+        assert!(sim_coqueta > 0.70, "expected high match for Coqueta, got {sim_coqueta}");
+        assert!(sim_te_bote < 0.25, "expected low match for Te Bote, got {sim_te_bote}");
     }
 
     #[test]

@@ -40,8 +40,8 @@ jobs:
             libfuse2t64 \
             curl
 
-      - name: Run unit tests
-        run: cargo test
+      - name: Run unit tests (excluding GPU probe on headless VM)
+        run: cargo test -- --skip vulkan_enumeration_does_not_panic
 
       - name: Install Freedesktop 25.08 Flatpak Platform & SDK
         run: |
@@ -81,13 +81,12 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Setup Vulkan SDK (for whisper.cpp Vulkan backend)
-        uses: humbletim/install-vulkan-sdk@v1.2
+      - name: Install Vulkan SDK (for whisper.cpp Vulkan backend)
+        uses: jakoch/install-vulkan-sdk-action@v1
         with:
           version: latest
-          cache: true
 
-      - name: Ensure LLVM / Clang & verify glslc
+      - name: Verify Vulkan SDK & LLVM / Clang
         shell: pwsh
         run: |
           if (-not (Test-Path "C:\Program Files\LLVM\bin")) {
@@ -96,6 +95,12 @@ jobs:
           echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
           echo "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
           Write-Host "VULKAN_SDK=$env:VULKAN_SDK"
+          if (-not (Test-Path "$env:VULKAN_SDK\Include\vulkan\vulkan.h")) {
+            throw "Missing vulkan.h under $env:VULKAN_SDK\Include"
+          }
+          if (-not (Test-Path "$env:VULKAN_SDK\Lib\vulkan-1.lib")) {
+            throw "Missing vulkan-1.lib under $env:VULKAN_SDK\Lib"
+          }
           glslc --version
 
       - name: Run unit tests (excluding GPU probe on headless VM)
