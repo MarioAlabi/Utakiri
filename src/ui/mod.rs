@@ -1,0 +1,1715 @@
+pub mod export_panel;
+pub mod model_manager;
+pub mod timeline;
+
+use crate::ai::identifier::{
+    build_browser_search_url, clean_transcript, identify_from_lyrics, identify_from_spoken_intro,
+    save_to_repertoire,
+};
+use crate::ai::segmenter::detect_song_segments_from_cache;
+use crate::ai::vocal_sep::isolate_vocals_to_16k;
+use crate::ai::whisper::WhisperEngine;
+use crate::i18n::strings;
+use crate::media::{
+    export_segments, extract_mono_16k_cached, extract_stereo_44k_window, fetch_vod_with_ytdlp,
+    format_song_label, guess_date_from_filename, probe_media, read_pcm_16k_window,
+};
+use crate::models::{
+    DownloadProgress, download_model, is_model_installed, load_settings, save_settings,
+};
+use crate::theme::{Palette, apply_studio_theme, badge, card_frame};
+use crate::types::{
+    AppSettings, IdStatus, MediaInfo, ModelId, SingingLanguageHint, SongSegment, UiLang,
+    format_timestamp, format_timestamp_precise, parse_timestamp,
+};
+use crate::ui::export_panel::{ExportAction, draw_export_panel};
+use crate::ui::model_manager::{ActiveDownload, ModelManagerAction, draw_model_manager};
+use crate::ui::timeline::{TimelineAction, TimelineState, draw_timeline};
+use crate::video::VideoPlayer;
+use eframe::egui;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+
+/// Messages sent from background worker threads back to the UI thread.
+enum WorkerMsg {
+    Progress { fraction: f32, text: String },
+    MediaLoaded {
+        info: MediaInfo,
+        cache_path: PathBuf,
+        peaks: Vec<(f32, f32)>,
+    },
+    SegmentsDetected {
+        segments: Vec<SongSegment>,
+        used_ai: bool,
+    },
+    SegmentIdentified {
+        segment_id: u64,
+        transcript: String,
+        detected_lang: String,
+        candidates: Vec<crate::types::TrackCandidate>,
+        status: IdStatus,
+    },
+    IdentifyBatchDone,
+    DownloadProgress(DownloadProgress),
+    DownloadDone { model_id: ModelId, result: Result<(), String> },
+    ExportDone(Result<Vec<PathBuf>, String>),
+    Error(String),
+}
+
+pub struct UtakiriApp {
+    settings: AppSettings,
+    theme_applied: bool,
+
+    media: Option<MediaInfo>,
+    pcm_cache_path: Option<PathBuf>,
+    peaks: Vec<(f32, f32)>,
+    segments: Vec<SongSegment>,
+    selected_idx: Option<usize>,
+    timeline: TimelineState,
+    player: VideoPlayer,
+
+    url_input: String,
+    start_edit: String,
+    end_edit: String,
+    copied_timer: Option<std::time::Instant>,
+
+    show_models_modal: bool,
+    installed_cache: HashMap<ModelId, bool>,
+    active_download: Option<ActiveDownload>,
+    download_cancel: Arc<AtomicBool>,
+
+    is_busy: bool,
+    busy_fraction: f32,
+    status_text: String,
+
+    tx: Sender<WorkerMsg>,
+    rx: Receiver<WorkerMsg>,
+}
+
+impl UtakiriApp {
+    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        let settings = load_settings();
+        let (tx, rx) = mpsc::channel();
+        let status_text = strings(settings.ui_lang).status_ready.to_string();
+
+        Self {
+            settings,
+            theme_applied: false,
+            media: None,
+            pcm_cache_path: None,
+            peaks: Vec::new(),
+            segments: Vec::new(),
+            selected_idx: None,
+            timeline: TimelineState::default(),
+            player: VideoPlayer::default(),
+            url_input: String::new(),
+            start_edit: String::new(),
+            end_edit: String::new(),
+            copied_timer: None,
+            show_models_modal: false,
+            installed_cache: HashMap::new(),
+            active_download: None,
+            download_cancel: Arc::new(AtomicBool::new(false)),
+            is_busy: false,
+            busy_fraction: 0.0,
+            status_text,
+            tx,
+            rx,
+        }
+    }
+
+    fn sync_time_inputs(&mut self) {
+        if let Some(seg) = self.selected_idx.and_then(|i| self.segments.get(i)) {
+            self.start_edit = format_timestamp_precise(seg.start_secs);
+            self.end_edit = format_timestamp_precise(seg.end_secs);
+        } else {
+            self.start_edit.clear();
+            self.end_edit.clear();
+        }
+    }
+
+    fn refresh_model_cache(&mut self) {
+        self.installed_cache.clear();
+        for id in ModelId::ALL {
+            self.installed_cache.insert(id, is_model_installed(id));
+        }
+    }
+
+    pub fn load_media_file(&mut self, path: PathBuf) {
+        if self.is_busy {
+            return;
+        }
+        self.player.stop();
+        self.is_busy = true;
+        self.busy_fraction = 0.1;
+        self.status_text = format!("Loading {}...", path.display());
+        let tx = self.tx.clone();
+
+        spawn_worker(tx, move |tx| {
+            let info = match probe_media(&path) {
+                Ok(i) => i,
+                Err(e) => {
+                    let _ = tx.send(WorkerMsg::Error(e));
+                    return;
+                }
+            };
+            let _ = tx.send(WorkerMsg::Progress {
+                fraction: 0.45,
+                text: "Caching 16 kHz audio to disk (low RAM mode)...".to_string(),
+            });
+            let (cache_path, peaks) = match extract_mono_16k_cached(&path, info.duration_secs, 2400)
+            {
+                Ok(res) => res,
+                Err(e) => {
+                    let _ = tx.send(WorkerMsg::Error(e));
+                    return;
+                }
+            };
+            let _ = tx.send(WorkerMsg::MediaLoaded {
+                info,
+                cache_path,
+                peaks,
+            });
+        });
+    }
+
+    fn fetch_url_vod(&mut self) {
+        let url = self.url_input.trim().to_string();
+        if url.is_empty() || self.is_busy {
+            return;
+        }
+        self.player.stop();
+        self.is_busy = true;
+        self.busy_fraction = 0.15;
+        self.status_text = "Fetching VOD with yt-dlp...".to_string();
+        let tx = self.tx.clone();
+
+        spawn_worker(tx, move |tx| match fetch_vod_with_ytdlp(&url) {
+            Ok(path) => {
+                let info = match probe_media(&path) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        let _ = tx.send(WorkerMsg::Error(e));
+                        return;
+                    }
+                };
+                let _ = tx.send(WorkerMsg::Progress {
+                    fraction: 0.55,
+                    text: "Caching 16 kHz audio to disk...".to_string(),
+                });
+                match extract_mono_16k_cached(&path, info.duration_secs, 2400) {
+                    Ok((cache_path, peaks)) => {
+                        let _ = tx.send(WorkerMsg::MediaLoaded {
+                            info,
+                            cache_path,
+                            peaks,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(WorkerMsg::Error(e));
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(WorkerMsg::Error(e));
+            }
+        });
+    }
+
+    fn run_song_detection(&mut self) {
+        let (Some(media), Some(cache_path)) = (&self.media, &self.pcm_cache_path) else {
+            return;
+        };
+        if self.is_busy {
+            return;
+        }
+        self.is_busy = true;
+        self.busy_fraction = 0.05;
+        self.status_text = "Analyzing singing segments...".to_string();
+
+        let cache = cache_path.clone();
+        let dur = media.duration_secs;
+        let cfg = self.settings.detection.clone();
+        let tx = self.tx.clone();
+
+        spawn_worker(tx, move |tx| {
+            let res = detect_song_segments_from_cache(&cache, dur, &cfg, |frac, msg| {
+                let _ = tx.send(WorkerMsg::Progress {
+                    fraction: frac,
+                    text: msg.to_string(),
+                });
+            });
+            match res {
+                Ok((segments, used_ai)) => {
+                    let _ = tx.send(WorkerMsg::SegmentsDetected { segments, used_ai });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerMsg::Error(e));
+                }
+            }
+        });
+    }
+
+    fn run_identification(&mut self, target_indices: Vec<usize>) {
+        let (Some(media), Some(cache_path)) = (self.media.clone(), self.pcm_cache_path.clone())
+        else {
+            return;
+        };
+        if self.is_busy || target_indices.is_empty() {
+            return;
+        }
+
+        let whisper_id = self.settings.detection.whisper_model;
+        if !is_model_installed(whisper_id) {
+            self.show_models_modal = true;
+            self.status_text = "Download a Whisper model in AI Models first.".to_string();
+            return;
+        }
+
+        let jobs: Vec<SongSegment> = target_indices
+            .iter()
+            .filter_map(|&idx| self.segments.get(idx).cloned())
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+
+        for &idx in &target_indices {
+            if let Some(s) = self.segments.get_mut(idx) {
+                s.id_status = IdStatus::Identifying;
+            }
+        }
+
+        self.is_busy = true;
+        self.busy_fraction = 0.05;
+        self.status_text = "Loading Whisper ONNX model...".to_string();
+
+        let cfg = self.settings.detection.clone();
+        let tx = self.tx.clone();
+
+        spawn_worker(tx, move |tx| {
+            let mut engine = match WhisperEngine::load(cfg.whisper_model) {
+                Ok(e) => e,
+                Err(e) => {
+                    let _ = tx.send(WorkerMsg::Error(e));
+                    return;
+                }
+            };
+
+            let total = jobs.len();
+            let use_kim = cfg.isolate_vocals && is_model_installed(ModelId::KimVocal2);
+
+            struct NetJob {
+                seg_id: u64,
+                transcript: String,
+                detected_lang: String,
+                intro_text: Option<(String, String)>,
+            }
+
+            let queue: Arc<Mutex<VecDeque<NetJob>>> = Arc::new(Mutex::new(VecDeque::new()));
+            let producer_done = Arc::new(AtomicBool::new(false));
+            let net_done_count = Arc::new(AtomicUsize::new(0));
+            let net_workers = 3_usize.min(total.max(1));
+            let mut handles = Vec::with_capacity(net_workers);
+
+            for _ in 0..net_workers {
+                let q = Arc::clone(&queue);
+                let p_done = Arc::clone(&producer_done);
+                let done_cnt = Arc::clone(&net_done_count);
+                let cfg_w = cfg.clone();
+                let tx_w = tx.clone();
+
+                handles.push(std::thread::spawn(move || {
+                    loop {
+                        let next_item = q.lock().ok().and_then(|mut l| l.pop_front());
+                        let Some(item) = next_item else {
+                            if p_done.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                            continue;
+                        };
+
+                        let (mut candidates, mut status) = identify_from_lyrics(
+                            &item.transcript,
+                            &item.detected_lang,
+                            cfg_w.use_lrclib,
+                            cfg_w.use_ollama,
+                            &cfg_w.ollama_model,
+                        );
+                        let mut full_transcript = item.transcript;
+
+                        if status == IdStatus::Unidentified
+                            && let Some((intro_txt, intro_lang)) = item.intro_text
+                        {
+                            let (intro_cands, intro_status) = identify_from_spoken_intro(
+                                &intro_txt,
+                                &intro_lang,
+                                cfg_w.use_lrclib,
+                                cfg_w.use_ollama,
+                                &cfg_w.ollama_model,
+                            );
+                            if !intro_txt.trim().is_empty() {
+                                full_transcript = format!("{full_transcript}\n[Intro]: {intro_txt}");
+                            }
+                            if !intro_cands.is_empty() {
+                                candidates = intro_cands;
+                                status = intro_status;
+                            }
+                        }
+
+                        let _ = tx_w.send(WorkerMsg::SegmentIdentified {
+                            segment_id: item.seg_id,
+                            transcript: full_transcript,
+                            detected_lang: item.detected_lang,
+                            candidates,
+                            status,
+                        });
+
+                        let completed = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                        let _ = tx_w.send(WorkerMsg::Progress {
+                            fraction: (completed as f32 / total as f32).clamp(0.05, 1.0),
+                            text: format!("Identified {completed}/{total} songs..."),
+                        });
+                    }
+                }));
+            }
+
+            let load_window = |start: f64, dur: f64| -> Vec<f32> {
+                if use_kim {
+                    match extract_stereo_44k_window(&media.path, start, dur)
+                        .and_then(|(l, r)| isolate_vocals_to_16k(&l, &r))
+                    {
+                        Ok(vocals) if !vocals.is_empty() => vocals,
+                        _ => read_pcm_16k_window(&cache_path, start, dur).unwrap_or_default(),
+                    }
+                } else {
+                    read_pcm_16k_window(&cache_path, start, dur).unwrap_or_default()
+                }
+            };
+
+            for (i, seg) in jobs.iter().enumerate() {
+                let _ = tx.send(WorkerMsg::Progress {
+                    fraction: ((i as f32 + 0.1) / total as f32).min(0.95),
+                    text: format!(
+                        "Transcribing song {}/{} [{}]...",
+                        i + 1,
+                        total,
+                        engine.backend_label
+                    ),
+                });
+
+                let probe_start = (seg.start_secs + cfg.lyric_probe_offset_secs)
+                    .min((seg.end_secs - 10.0).max(seg.start_secs));
+                let probe_dur = (seg.end_secs - probe_start).clamp(8.0, 30.0);
+                let win1 = load_window(probe_start, probe_dur);
+
+                let mut chosen = engine.transcribe_window(&win1, cfg.language_hint);
+
+                // Enrich with a second chorus window (~55s in) when the song is long enough,
+                // either to recover short/empty intros or to disambiguate via full LRCLIB lyrics.
+                if let Ok(res1) = chosen.as_ref().cloned() {
+                    let c1 = clean_transcript(&res1.text);
+                    if seg.duration_secs() >= 85.0 && (c1.chars().count() < 50 || cfg.use_lrclib) {
+                        let probe2_start =
+                            (seg.start_secs + 55.0).min((seg.end_secs - 12.0).max(seg.start_secs));
+                        if (probe2_start - probe_start).abs() >= 12.0 {
+                            let probe2_dur = (seg.end_secs - probe2_start).clamp(10.0, 30.0);
+                            let win2 = load_window(probe2_start, probe2_dur);
+                            if let Ok(res2) = engine.transcribe_window(&win2, cfg.language_hint) {
+                                let c2 = clean_transcript(&res2.text);
+                                if !c2.is_empty() {
+                                    let combined_text = if c1.is_empty() {
+                                        res2.text.clone()
+                                    } else {
+                                        format!("{}\n{}", res1.text.trim(), res2.text.trim())
+                                    };
+                                    let has_cjk = |s: &str| {
+                                        s.chars().any(|c| {
+                                            ('\u{3040}'..='\u{30FF}').contains(&c)
+                                                || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+                                                || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+                                        })
+                                    };
+                                    let lang = if (has_cjk(&c2) && !has_cjk(&c1))
+                                        || (has_cjk(&c2) == has_cjk(&c1)
+                                            && c2.chars().count() > c1.chars().count())
+                                    {
+                                        res2.detected_lang
+                                    } else {
+                                        res1.detected_lang
+                                    };
+                                    chosen = Ok(crate::ai::whisper::WhisperResult {
+                                        text: combined_text,
+                                        detected_lang: lang,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                match chosen {
+                    Ok(res) => {
+                        // Transcribe 12s pre-song intro if lyrics look sparse so network threads can use it
+                        let intro_text = if clean_transcript(&res.text).chars().count() < 14
+                            && seg.start_secs >= 4.0
+                        {
+                            let intro_start = (seg.start_secs - 12.0).max(0.0);
+                            let intro_dur = seg.start_secs - intro_start;
+                            read_pcm_16k_window(&cache_path, intro_start, intro_dur)
+                                .ok()
+                                .and_then(|pcm| engine.transcribe_window(&pcm, cfg.language_hint).ok())
+                                .map(|ir| (ir.text, ir.detected_lang))
+                        } else {
+                            None
+                        };
+
+                        if let Ok(mut q) = queue.lock() {
+                            q.push_back(NetJob {
+                                seg_id: seg.id,
+                                transcript: res.text,
+                                detected_lang: res.detected_lang,
+                                intro_text,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(WorkerMsg::SegmentIdentified {
+                            segment_id: seg.id,
+                            transcript: format!("[Error: {e}]"),
+                            detected_lang: String::new(),
+                            candidates: Vec::new(),
+                            status: IdStatus::Unidentified,
+                        });
+                        net_done_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+
+            producer_done.store(true, Ordering::Relaxed);
+            for h in handles {
+                let _ = h.join();
+            }
+            let _ = tx.send(WorkerMsg::IdentifyBatchDone);
+        });
+    }
+
+    fn start_model_download(&mut self, id: ModelId) {
+        if self.active_download.is_some() {
+            return;
+        }
+        self.download_cancel.store(false, Ordering::Relaxed);
+        let cancel = Arc::clone(&self.download_cancel);
+        let tx = self.tx.clone();
+        self.active_download = Some(ActiveDownload {
+            model_id: id,
+            file_name: String::new(),
+            fraction: 0.0,
+            mb_done: 0.0,
+            mb_total: 0.0,
+        });
+
+        std::thread::spawn(move || {
+            let res = download_model(id, cancel, |p| {
+                let _ = tx.send(WorkerMsg::DownloadProgress(p));
+            });
+            let _ = tx.send(WorkerMsg::DownloadDone {
+                model_id: id,
+                result: res,
+            });
+        });
+    }
+
+    fn run_export(&mut self) {
+        let Some(media) = self.media.clone() else {
+            return;
+        };
+        if self.is_busy {
+            return;
+        }
+        self.is_busy = true;
+        self.busy_fraction = 0.05;
+        self.status_text = "Exporting...".to_string();
+        let segments = self.segments.clone();
+        let cfg = self.settings.export.clone();
+        let ui_lang = self.settings.ui_lang;
+        let tx = self.tx.clone();
+
+        spawn_worker(tx, move |tx| {
+            let res = export_segments(&media, &segments, &cfg, ui_lang, |done, total, label| {
+                let _ = tx.send(WorkerMsg::Progress {
+                    fraction: done as f32 / total.max(1) as f32,
+                    text: format!("Exporting ({done}/{total}): {label}"),
+                });
+            });
+            let _ = tx.send(WorkerMsg::ExportDone(res));
+        });
+    }
+
+    fn poll_worker(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                WorkerMsg::Progress { fraction, text } => {
+                    self.busy_fraction = fraction;
+                    self.status_text = text;
+                }
+                WorkerMsg::MediaLoaded {
+                    info,
+                    cache_path,
+                    peaks,
+                } => {
+                    self.status_text = format!(
+                        "{} ({}) ready",
+                        info.file_name,
+                        format_timestamp(info.duration_secs)
+                    );
+                    let dur = info.duration_secs;
+                    let has_vid = info.has_video;
+                    let path = info.path.clone();
+                    if let Some(d) = guess_date_from_filename(&info.file_name) {
+                        self.settings.export.stream_date = d;
+                    }
+                    self.media = Some(info);
+                    self.pcm_cache_path = Some(cache_path);
+                    self.peaks = peaks;
+                    self.segments.clear();
+                    self.selected_idx = None;
+                    self.timeline = TimelineState::default();
+                    self.player.reset(dur);
+                    if has_vid {
+                        self.player.request_scrub_frame(&path, 0.0);
+                    }
+                    self.is_busy = false;
+                    self.busy_fraction = 0.0;
+                }
+                WorkerMsg::SegmentsDetected { segments, used_ai } => {
+                    let count = segments.len();
+                    self.segments = segments;
+                    self.selected_idx = if count > 0 { Some(0) } else { None };
+                    self.sync_time_inputs();
+                    self.is_busy = false;
+                    self.busy_fraction = 0.0;
+                    self.status_text = if used_ai {
+                        format!("Detected {count} song(s) using YAMNet AI.")
+                    } else {
+                        format!("Detected {count} song(s) (energy fallback — download YAMNet for best results).")
+                    };
+                    if self.settings.detection.auto_identify && count > 0 {
+                        let all_idx: Vec<usize> = (0..count).collect();
+                        self.run_identification(all_idx);
+                    }
+                }
+                WorkerMsg::SegmentIdentified {
+                    segment_id,
+                    transcript,
+                    detected_lang,
+                    candidates,
+                    status,
+                } => {
+                    if let Some(seg) = self.segments.iter_mut().find(|s| s.id == segment_id) {
+                        seg.transcript = transcript;
+                        seg.detected_lang = detected_lang.to_uppercase();
+                        if let Some(top) = candidates.first() {
+                            seg.title = top.title.clone();
+                            seg.artist = top.artist.clone();
+                            seg.id_confidence = top.score;
+                            if top.score >= 0.75 && top.source.contains("LRCLIB") {
+                                save_to_repertoire(
+                                    &top.title,
+                                    &top.artist,
+                                    &seg.detected_lang,
+                                    &seg.transcript,
+                                );
+                            }
+                        }
+                        seg.candidates = candidates;
+                        seg.id_status = status;
+                    }
+                }
+                WorkerMsg::IdentifyBatchDone => {
+                    self.is_busy = false;
+                    self.busy_fraction = 0.0;
+                    self.status_text = "Song identification finished.".to_string();
+                }
+                WorkerMsg::DownloadProgress(p) => {
+                    if let Some(dl) = self.active_download.as_mut() {
+                        dl.file_name = p.file_name;
+                        dl.mb_done = p.downloaded_bytes as f32 / (1024.0 * 1024.0);
+                        dl.mb_total = p.total_bytes.max(1) as f32 / (1024.0 * 1024.0);
+                        dl.fraction =
+                            (p.downloaded_bytes as f32 / p.total_bytes.max(1) as f32).clamp(0.0, 1.0);
+                    }
+                }
+                WorkerMsg::DownloadDone { model_id, result } => {
+                    self.active_download = None;
+                    self.refresh_model_cache();
+                    match result {
+                        Ok(()) => {
+                            self.status_text =
+                                format!("Model {:?} downloaded successfully.", model_id);
+                        }
+                        Err(e) => {
+                            self.status_text = format!("Download error: {e}");
+                        }
+                    }
+                }
+                WorkerMsg::ExportDone(res) => {
+                    self.is_busy = false;
+                    self.busy_fraction = 0.0;
+                    match res {
+                        Ok(paths) => {
+                            self.status_text =
+                                format!("Exported {} file(s) successfully.", paths.len());
+                        }
+                        Err(e) => {
+                            self.status_text = format!("Export failed: {e}");
+                        }
+                    }
+                }
+                WorkerMsg::Error(e) => {
+                    self.is_busy = false;
+                    self.busy_fraction = 0.0;
+                    self.status_text = format!("Error: {e}");
+                }
+            }
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(first) = dropped.first()
+            && let Some(path) = &first.path
+        {
+            self.load_media_file(path.clone());
+        }
+    }
+    fn handle_keyboard_transport(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let Some(media) = self.media.clone() else {
+            return;
+        };
+
+        let (left, right, space, shift, ctrl) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::Space),
+                i.modifiers.shift,
+                i.modifiers.ctrl,
+            )
+        });
+
+        let step = if ctrl {
+            30.0
+        } else if shift {
+            1.0
+        } else {
+            5.0
+        };
+
+        if left {
+            let target = (self.player.playhead_secs - step).max(0.0);
+            self.player.seek(&media.path, media.has_video, target);
+            self.timeline.playhead_secs = self.player.playhead_secs;
+        } else if right {
+            let target = (self.player.playhead_secs + step).min(media.duration_secs);
+            self.player.seek(&media.path, media.has_video, target);
+            self.timeline.playhead_secs = self.player.playhead_secs;
+        } else if space {
+            self.player.toggle_play_pause(&media.path, media.has_video);
+        }
+    }
+}
+
+impl eframe::App for UtakiriApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.theme_applied {
+            apply_studio_theme(ctx);
+            self.refresh_model_cache();
+            self.theme_applied = true;
+        }
+
+        self.poll_worker();
+        self.handle_dropped_files(ctx);
+        self.handle_keyboard_transport(ctx);
+
+        let _ = self.player.update_and_texture(ctx);
+        self.timeline.playhead_secs = self.player.playhead_secs;
+        if self.player.is_playing {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        } else if self.is_busy || self.active_download.is_some() || self.media.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+
+        let s = strings(self.settings.ui_lang);
+
+        // Top studio header bar
+        egui::TopBottomPanel::top("top_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(Palette::BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(14, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("UTAKIRI")
+                                    .size(19.0)
+                                    .strong()
+                                    .color(Palette::TEXT_PRIMARY),
+                            );
+                            badge(ui, "歌切り · Malabi", Palette::ACCENT_CORAL);
+                        });
+                        ui.label(
+                            egui::RichText::new(s.subtitle)
+                                .size(11.5)
+                                .color(Palette::TEXT_MUTED),
+                        );
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // ES / EN toggle
+                        let lang_label = match self.settings.ui_lang {
+                            UiLang::Es => "ES",
+                            UiLang::En => "EN",
+                        };
+                        if ui.button(lang_label).clicked() {
+                            self.settings.ui_lang = match self.settings.ui_lang {
+                                UiLang::Es => UiLang::En,
+                                UiLang::En => UiLang::Es,
+                            };
+                            save_settings(&self.settings);
+                        }
+
+                        let missing_core = !is_model_installed(ModelId::Yamnet)
+                            || !is_model_installed(self.settings.detection.whisper_model);
+                        let models_text = if missing_core {
+                            format!("● {}", s.models_btn)
+                        } else {
+                            s.models_btn.to_string()
+                        };
+                        let m_btn = egui::Button::new(
+                            egui::RichText::new(models_text).color(if missing_core {
+                                Palette::ACCENT_AMBER
+                            } else {
+                                Palette::TEXT_PRIMARY
+                            }),
+                        );
+                        if ui.add(m_btn).clicked() {
+                            self.refresh_model_cache();
+                            self.show_models_modal = true;
+                        }
+
+                        let has_media = self.media.is_some();
+                        let has_segs = !self.segments.is_empty();
+
+                        let id_btn = egui::Button::new(
+                            egui::RichText::new(s.identify_all_btn).strong(),
+                        )
+                        .fill(Palette::ACCENT_INDIGO);
+                        if ui
+                            .add_enabled(has_media && has_segs && !self.is_busy, id_btn)
+                            .clicked()
+                        {
+                            let all_idx: Vec<usize> = (0..self.segments.len()).collect();
+                            self.run_identification(all_idx);
+                        }
+
+                        let detect_btn = egui::Button::new(
+                            egui::RichText::new(s.analyze_btn).strong(),
+                        )
+                        .fill(Palette::ACCENT_CORAL);
+                        if ui
+                            .add_enabled(has_media && !self.is_busy, detect_btn)
+                            .clicked()
+                        {
+                            self.run_song_detection();
+                        }
+
+                        if ui.add_enabled(!self.is_busy, egui::Button::new(s.open_video)).clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Media", &["mkv", "mp4", "webm", "mov", "m4a", "mp3", "flac", "wav"])
+                                .pick_file()
+                        {
+                            self.load_media_file(path);
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.url_input)
+                            .hint_text(s.paste_url)
+                            .desired_width(360.0),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.is_busy && !self.url_input.trim().is_empty(),
+                            egui::Button::new(s.download_url),
+                        )
+                        .clicked()
+                    {
+                        self.fetch_url_vod();
+                    }
+
+                    if let Some(m) = &self.media {
+                        ui.separator();
+                        badge(ui, &m.file_name, Palette::ACCENT_CYAN);
+                        badge(ui, &format_timestamp(m.duration_secs), Palette::ACCENT_INDIGO);
+                    }
+                });
+            });
+
+        // Bottom status bar
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(Palette::BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(14, 7)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(&self.status_text)
+                            .size(12.0)
+                            .color(Palette::TEXT_MUTED),
+                    );
+                    if self.is_busy {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::ProgressBar::new(self.busy_fraction)
+                                    .desired_width(240.0)
+                                    .animate(true),
+                            );
+                        });
+                    }
+                });
+            });
+
+        // Main Studio Workspace
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // 1. Video Preview + Transport + Waveform Timeline card
+            card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // LEFT: Embedded lightweight video preview + transport bar
+                    ui.vertical(|ui| {
+                        let preview_size = egui::vec2(320.0, 180.0);
+                        let (vid_rect, _) = ui.allocate_exact_size(
+                            preview_size,
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect(
+                            vid_rect,
+                            egui::CornerRadius::same(8),
+                            Palette::BG_BASE,
+                            egui::Stroke::new(1.0_f32, Palette::BORDER),
+                            egui::StrokeKind::Inside,
+                        );
+                        if let Some(tex) = self.player.update_and_texture(ctx) {
+                            ui.painter().image(
+                                tex.id(),
+                                vid_rect.shrink(1.0),
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                        } else {
+                            let label = if self.media.as_ref().is_some_and(|m| !m.has_video) {
+                                "Audio only"
+                            } else {
+                                "Video Preview"
+                            };
+                            ui.painter().text(
+                                vid_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                label,
+                                egui::FontId::proportional(13.0),
+                                Palette::TEXT_MUTED,
+                            );
+                        }
+
+                        ui.add_space(4.0);
+                        if let Some(media) = self.media.clone() {
+                            ui.horizontal(|ui| {
+                                for (lbl, spd) in [
+                                    ("◀◀4x", -4.0_f32),
+                                    ("◀2x", -2.0),
+                                    ("◀1x", -1.0),
+                                ] {
+                                    let active = self.player.is_playing
+                                        && (self.player.speed - spd).abs() < 0.05;
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(lbl).size(11.0).strong(),
+                                    )
+                                    .fill(if active {
+                                        Palette::ACCENT_CORAL
+                                    } else {
+                                        Palette::BG_CARD_ALT
+                                    });
+                                    if ui.add(btn).clicked() {
+                                        self.player.start_playback(
+                                            &media.path,
+                                            media.has_video,
+                                            self.player.playhead_secs,
+                                            None,
+                                            spd,
+                                        );
+                                    }
+                                }
+
+                                let play_lbl = if self.player.is_playing { "⏸" } else { "▶" };
+                                let play_btn = egui::Button::new(
+                                    egui::RichText::new(play_lbl).size(13.0).strong(),
+                                )
+                                .fill(Palette::ACCENT_INDIGO);
+                                if ui.add(play_btn).clicked() {
+                                    self.player.toggle_play_pause(&media.path, media.has_video);
+                                }
+
+                                for (lbl, spd) in [
+                                    ("1x▶", 1.0_f32),
+                                    ("2x▶", 2.0),
+                                    ("4x▶▶", 4.0),
+                                ] {
+                                    let active = self.player.is_playing
+                                        && (self.player.speed - spd).abs() < 0.05;
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(lbl).size(11.0).strong(),
+                                    )
+                                    .fill(if active {
+                                        Palette::ACCENT_EMERALD
+                                    } else {
+                                        Palette::BG_CARD_ALT
+                                    });
+                                    if ui.add(btn).clicked() {
+                                        self.player.start_playback(
+                                            &media.path,
+                                            media.has_video,
+                                            self.player.playhead_secs,
+                                            None,
+                                            spd,
+                                        );
+                                    }
+                                }
+                            });
+                            ui.label(
+                                egui::RichText::new(s.transport_hint)
+                                    .size(10.5)
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                        }
+                    });
+
+                    ui.add_space(6.0);
+
+                    // RIGHT: Interactive Waveform & Timeline
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(s.timeline_title)
+                                .strong()
+                                .size(14.0)
+                                .color(Palette::TEXT_PRIMARY),
+                        );
+
+                        let dur = self.media.as_ref().map(|m| m.duration_secs).unwrap_or(0.0);
+                        match draw_timeline(
+                            ui,
+                            &mut self.timeline,
+                            &self.peaks,
+                            dur,
+                            &mut self.segments,
+                            self.selected_idx,
+                            s.drop_hint,
+                        ) {
+                            TimelineAction::Select { idx, seek_secs } => {
+                                self.selected_idx = Some(idx);
+                                self.sync_time_inputs();
+                                if let Some(media) = &self.media {
+                                    self.player.seek(&media.path, media.has_video, seek_secs);
+                                }
+                            }
+                            TimelineAction::Seek(t) => {
+                                if let Some(media) = &self.media {
+                                    self.player.seek(&media.path, media.has_video, t);
+                                }
+                            }
+                            TimelineAction::SegmentEdited(idx) => {
+                                if self.selected_idx == Some(idx) {
+                                    self.sync_time_inputs();
+                                }
+                            }
+                            TimelineAction::None => {}
+                        }
+                    });
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // 2. Lower Split: Tracks list (left) + Inspector & Export (right)
+            ui.columns(2, |cols| {
+                // LEFT: Detected Songs List + AI Detection Settings
+                cols[0].vertical(|ui| {
+                    card_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} ({})",
+                                    s.tracks_title,
+                                    self.segments.len()
+                                ))
+                                .strong()
+                                .size(14.0),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            self.media.is_some(),
+                                            egui::Button::new(s.add_manual),
+                                        )
+                                        .clicked()
+                                    {
+                                        let dur = self
+                                            .media
+                                            .as_ref()
+                                            .map(|m| m.duration_secs)
+                                            .unwrap_or(60.0);
+                                        let start = self.timeline.playhead_secs.min(dur - 5.0).max(0.0);
+                                        let end = (start + 180.0).min(dur);
+                                        let next_id = self
+                                            .segments
+                                            .iter()
+                                            .map(|x| x.id)
+                                            .max()
+                                            .unwrap_or(0)
+                                            + 1;
+                                        self.segments.push(SongSegment {
+                                            id: next_id,
+                                            start_secs: start,
+                                            end_secs: end,
+                                            enabled: true,
+                                            title: String::new(),
+                                            artist: String::new(),
+                                            detected_lang: String::new(),
+                                            music_confidence: 1.0,
+                                            id_confidence: 0.0,
+                                            id_status: IdStatus::Manual,
+                                            transcript: String::new(),
+                                            candidates: Vec::new(),
+                                        });
+                                        self.selected_idx = Some(self.segments.len() - 1);
+                                        self.sync_time_inputs();
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("tracks_scroll")
+                            .max_height(265.0)
+                            .show(ui, |ui| {
+                                if self.segments.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(s.no_segments)
+                                            .color(Palette::TEXT_MUTED),
+                                    );
+                                } else {
+                                    let mut clicked_idx = None;
+                                    for (idx, seg) in self.segments.iter_mut().enumerate() {
+                                        let is_sel = self.selected_idx == Some(idx);
+                                        let bg = if is_sel {
+                                            Palette::BG_CARD_ALT
+                                        } else {
+                                            Palette::BG_CARD
+                                        };
+                                        let stroke = if is_sel {
+                                            egui::Stroke::new(1.4_f32, Palette::ACCENT_INDIGO)
+                                        } else {
+                                            egui::Stroke::new(1.0_f32, Palette::BORDER)
+                                        };
+                                        let resp = egui::Frame::new()
+                                            .fill(bg)
+                                            .stroke(stroke)
+                                            .corner_radius(egui::CornerRadius::same(8))
+                                            .inner_margin(egui::Margin::symmetric(10, 7))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.checkbox(&mut seg.enabled, "");
+                                                    let title_text = format_song_label(
+                                                        seg,
+                                                        &self.settings.export,
+                                                        self.settings.ui_lang,
+                                                    );
+                                                    let lbl = ui.selectable_label(
+                                                        is_sel,
+                                                        egui::RichText::new(title_text).strong(),
+                                                    );
+                                                    if lbl.clicked() {
+                                                        clicked_idx = Some(idx);
+                                                    }
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if !seg.detected_lang.is_empty() {
+                                                                badge(
+                                                                    ui,
+                                                                    &seg.detected_lang,
+                                                                    Palette::ACCENT_CYAN,
+                                                                );
+                                                            }
+                                                            ui.label(
+                                                                egui::RichText::new(format!(
+                                                                    "{} - {}",
+                                                                    format_timestamp(seg.start_secs),
+                                                                    format_timestamp(seg.end_secs)
+                                                                ))
+                                                                .monospace()
+                                                                .size(11.5)
+                                                                .color(Palette::TEXT_MUTED),
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                        if resp.response.clicked() {
+                                            clicked_idx = Some(idx);
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+                                    if let Some(i) = clicked_idx {
+                                        self.selected_idx = Some(i);
+                                        let target_t = self.segments[i].start_secs;
+                                        self.timeline.playhead_secs = target_t;
+                                        if let Some(media) = &self.media {
+                                            self.player.seek(&media.path, media.has_video, target_t);
+                                        }
+                                        self.sync_time_inputs();
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Detection & AI Settings card
+                    card_frame().show(ui, |ui| {
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new(s.detection_settings).strong(),
+                        )
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            let mut changed = false;
+                            ui.horizontal(|ui| {
+                                ui.label(s.singing_lang);
+                                egui::ComboBox::from_id_salt("lang_hint")
+                                    .selected_text(self.settings.detection.language_hint.short_label())
+                                    .show_ui(ui, |ui| {
+                                        for hint in SingingLanguageHint::ALL {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.settings.detection.language_hint,
+                                                    hint,
+                                                    hint.short_label(),
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+
+                                ui.separator();
+                                ui.label(s.whisper_model);
+                                egui::ComboBox::from_id_salt("whisper_tier")
+                                    .selected_text(match self.settings.detection.whisper_model {
+                                        ModelId::WhisperBase => "Base",
+                                        ModelId::WhisperSmall => "Small",
+                                        ModelId::WhisperLargeV3Turbo => "Large-v3-Turbo",
+                                        _ => "Small",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        for tier in ModelId::WHISPER_TIERS {
+                                            let lbl = match tier {
+                                                ModelId::WhisperBase => "Base (148 MB)",
+                                                ModelId::WhisperSmall => "Small q5 (190 MB)",
+                                                ModelId::WhisperLargeV3Turbo => "Large-v3-Turbo q5 (574 MB)",
+                                                _ => "",
+                                            };
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.settings.detection.whisper_model,
+                                                    tier,
+                                                    lbl,
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                            });
+
+                            ui.horizontal(|ui| {
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.settings.detection.auto_identify,
+                                        s.auto_identify,
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.settings.detection.isolate_vocals,
+                                        s.isolate_vocals,
+                                    )
+                                    .changed();
+                            });
+                            ui.horizontal(|ui| {
+                                changed |= ui
+                                    .checkbox(&mut self.settings.detection.use_lrclib, s.use_lrclib)
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(&mut self.settings.detection.use_ollama, s.use_ollama)
+                                    .changed();
+                            });
+
+                            if self.settings.detection.use_ollama {
+                                ui.horizontal(|ui| {
+                                    ui.label("Ollama model:");
+                                    changed |= ui
+                                        .text_edit_singleline(
+                                            &mut self.settings.detection.ollama_model,
+                                        )
+                                        .changed();
+                                });
+                            }
+
+                            egui::Grid::new("seg_sliders").num_columns(2).show(ui, |ui| {
+                                ui.label(s.music_threshold);
+                                changed |= ui
+                                    .add(egui::Slider::new(
+                                        &mut self.settings.detection.music_threshold,
+                                        0.15..=0.75,
+                                    ))
+                                    .changed();
+                                ui.end_row();
+
+                                ui.label(s.min_song_secs);
+                                changed |= ui
+                                    .add(egui::Slider::new(
+                                        &mut self.settings.detection.min_song_secs,
+                                        20.0..=120.0,
+                                    ))
+                                    .changed();
+                                ui.end_row();
+
+                                ui.label(s.max_gap_secs);
+                                changed |= ui
+                                    .add(egui::Slider::new(
+                                        &mut self.settings.detection.max_gap_secs,
+                                        3.0..=30.0,
+                                    ))
+                                    .changed();
+                                ui.end_row();
+
+                                ui.label(s.probe_offset);
+                                changed |= ui
+                                    .add(egui::Slider::new(
+                                        &mut self.settings.detection.lyric_probe_offset_secs,
+                                        0.0..=60.0,
+                                    ))
+                                    .changed();
+                                ui.end_row();
+                            });
+
+                            if changed {
+                                save_settings(&self.settings);
+                            }
+                        });
+                    });
+                });
+
+                // RIGHT: Song Inspector + YouTube Chapters & Export
+                cols[1].vertical(|ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("right_scroll")
+                        .show(ui, |ui| {
+                            card_frame().show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(s.inspector_title)
+                                        .strong()
+                                        .size(14.0),
+                                );
+
+                                let mut reidentify_sel = None;
+                                let mut delete_sel = None;
+                                let mut merge_sel = None;
+                                let mut split_sel = None;
+
+                                if let Some(idx) = self.selected_idx
+                                    && idx < self.segments.len()
+                                {
+                                    let max_dur = self
+                                        .media
+                                        .as_ref()
+                                        .map(|m| m.duration_secs)
+                                        .unwrap_or(99999.0);
+                                    let can_merge = idx + 1 < self.segments.len();
+                                    let ph = self.player.playhead_secs;
+                                    let can_split = !self.is_busy
+                                        && ph > self.segments[idx].start_secs + 5.0
+                                        && ph < self.segments[idx].end_secs - 5.0;
+
+                                    ui.horizontal(|ui| {
+                                        if let Some(media) = &self.media {
+                                            if ui.button(s.play_preview).clicked() {
+                                                let seg = &self.segments[idx];
+                                                self.player.start_playback(
+                                                    &media.path,
+                                                    media.has_video,
+                                                    seg.start_secs,
+                                                    Some(seg.end_secs),
+                                                    1.0,
+                                                );
+                                            }
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !self.is_busy,
+                                                egui::Button::new(s.reidentify),
+                                            )
+                                            .clicked()
+                                        {
+                                            reidentify_sel = Some(idx);
+                                        }
+                                        if ui
+                                            .add_enabled(can_merge, egui::Button::new(s.merge_next))
+                                            .clicked()
+                                        {
+                                            merge_sel = Some(idx);
+                                        }
+                                        if ui
+                                            .add_enabled(can_split, egui::Button::new(s.split_here))
+                                            .clicked()
+                                        {
+                                            split_sel = Some((idx, ph));
+                                        }
+                                        if ui.button(s.delete_seg).clicked() {
+                                            delete_sel = Some(idx);
+                                        }
+                                    });
+
+                                    let seg = &mut self.segments[idx];
+
+                                    // Shift entire song segment forward or backward
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("{}:", s.shift_song))
+                                                .size(12.0)
+                                                .color(Palette::TEXT_MUTED),
+                                        );
+                                        for (lbl, delta) in [
+                                            ("◀ -5s", -5.0_f64),
+                                            ("◀ -1s", -1.0),
+                                            ("+1s ▶", 1.0),
+                                            ("+5s ▶", 5.0),
+                                        ] {
+                                            if ui.small_button(lbl).clicked() {
+                                                let dur = seg.duration_secs();
+                                                let max_s = (max_dur - dur).max(0.0);
+                                                let ns = (seg.start_secs + delta).clamp(0.0, max_s);
+                                                seg.start_secs = ns;
+                                                seg.end_secs = (ns + dur).min(max_dur);
+                                                self.start_edit =
+                                                    format_timestamp_precise(seg.start_secs);
+                                                self.end_edit =
+                                                    format_timestamp_precise(seg.end_secs);
+                                            }
+                                        }
+                                    });
+
+                                    egui::Grid::new("inspector_fields")
+                                        .num_columns(2)
+                                        .show(ui, |ui| {
+                                            ui.label(s.title_label);
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut seg.title)
+                                                    .desired_width(f32::INFINITY),
+                                            );
+                                            ui.end_row();
+
+                                            ui.label(s.artist_label);
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut seg.artist)
+                                                    .desired_width(f32::INFINITY),
+                                            );
+                                            ui.end_row();
+                                        });
+
+                                    ui.horizontal(|ui| {
+                                        ui.label(s.start_label);
+                                        if ui.small_button("-1s").clicked() {
+                                            seg.start_secs = (seg.start_secs - 1.0).max(0.0);
+                                            self.start_edit =
+                                                format_timestamp_precise(seg.start_secs);
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut self.start_edit)
+                                                    .desired_width(68.0),
+                                            )
+                                            .lost_focus()
+                                            && let Some(t) = parse_timestamp(&self.start_edit)
+                                        {
+                                            seg.start_secs = t.min(seg.end_secs - 2.0).max(0.0);
+                                        }
+                                        if ui.small_button("+1s").clicked() {
+                                            seg.start_secs =
+                                                (seg.start_secs + 1.0).min(seg.end_secs - 2.0);
+                                            self.start_edit =
+                                                format_timestamp_precise(seg.start_secs);
+                                        }
+                                        if ui.small_button(s.snap_start).clicked() {
+                                            let ph = self.player.playhead_secs;
+                                            seg.start_secs = ph.min(seg.end_secs - 2.0).max(0.0);
+                                            self.start_edit =
+                                                format_timestamp_precise(seg.start_secs);
+                                        }
+                                    });
+
+                                    ui.horizontal(|ui| {
+                                        ui.label(s.end_label);
+                                        if ui.small_button("-1s").clicked() {
+                                            seg.end_secs =
+                                                (seg.end_secs - 1.0).max(seg.start_secs + 2.0);
+                                            self.end_edit = format_timestamp_precise(seg.end_secs);
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut self.end_edit)
+                                                    .desired_width(68.0),
+                                            )
+                                            .lost_focus()
+                                            && let Some(t) = parse_timestamp(&self.end_edit)
+                                        {
+                                            seg.end_secs =
+                                                t.max(seg.start_secs + 2.0).min(max_dur);
+                                        }
+                                        if ui.small_button("+1s").clicked() {
+                                            seg.end_secs = (seg.end_secs + 1.0).min(max_dur);
+                                            self.end_edit = format_timestamp_precise(seg.end_secs);
+                                        }
+                                        if ui.small_button(s.snap_end).clicked() {
+                                            let ph = self.player.playhead_secs;
+                                            seg.end_secs =
+                                                ph.max(seg.start_secs + 2.0).min(max_dur);
+                                            self.end_edit = format_timestamp_precise(seg.end_secs);
+                                        }
+                                    });
+
+                                    if !seg.transcript.is_empty() {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(s.transcript_label)
+                                                    .size(12.0)
+                                                    .color(Palette::TEXT_MUTED),
+                                            );
+                                            if ui.small_button(s.search_browser).clicked() {
+                                                let url = build_browser_search_url(
+                                                    &seg.transcript,
+                                                    &seg.detected_lang,
+                                                );
+                                                crate::media::open_external(&url);
+                                            }
+                                        });
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut seg.transcript)
+                                                .desired_rows(2)
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                    }
+
+                                    ui.label(
+                                        egui::RichText::new(s.candidates_label)
+                                            .size(12.0)
+                                            .color(Palette::TEXT_MUTED),
+                                    );
+                                    if seg.candidates.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(s.no_candidates)
+                                                .small()
+                                                .color(Palette::TEXT_MUTED),
+                                        );
+                                    } else {
+                                        let mut apply_cand: Option<usize> = None;
+                                        for (ci, cand) in seg.candidates.iter().enumerate() {
+                                            ui.horizontal(|ui| {
+                                                if ui.small_button("✓").clicked() {
+                                                    apply_cand = Some(ci);
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} - {} ({:.0}% · {})",
+                                                        cand.title,
+                                                        cand.artist,
+                                                        cand.score * 100.0,
+                                                        cand.source
+                                                    ))
+                                                    .small(),
+                                                );
+                                            });
+                                        }
+                                        if let Some(ci) = apply_cand {
+                                            let chosen = seg.candidates[ci].clone();
+                                            seg.title = chosen.title.clone();
+                                            seg.artist = chosen.artist.clone();
+                                            seg.id_confidence = chosen.score;
+                                            seg.id_status = IdStatus::Manual;
+                                            save_to_repertoire(
+                                                &chosen.title,
+                                                &chosen.artist,
+                                                &seg.detected_lang,
+                                                &seg.transcript,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(s.no_segments)
+                                            .color(Palette::TEXT_MUTED),
+                                    );
+                                }
+
+                                if let Some(idx) = reidentify_sel {
+                                    self.run_identification(vec![idx]);
+                                }
+                                if let Some(idx) = merge_sel
+                                    && idx + 1 < self.segments.len()
+                                {
+                                    let next = self.segments.remove(idx + 1);
+                                    self.segments[idx].end_secs = next.end_secs;
+                                    self.sync_time_inputs();
+                                }
+                                if let Some((idx, ph)) = split_sel
+                                    && idx < self.segments.len()
+                                {
+                                    let orig_end = self.segments[idx].end_secs;
+                                    if ph > self.segments[idx].start_secs + 1.0
+                                        && ph < orig_end - 1.0
+                                    {
+                                        let next_id = self
+                                            .segments
+                                            .iter()
+                                            .map(|s| s.id)
+                                            .max()
+                                            .unwrap_or(0)
+                                            + 1;
+                                        self.segments[idx].end_secs = ph - 0.5;
+                                        let second = SongSegment {
+                                            id: next_id,
+                                            start_secs: ph + 0.5,
+                                            end_secs: orig_end,
+                                            enabled: true,
+                                            title: String::new(),
+                                            artist: String::new(),
+                                            detected_lang: self.segments[idx].detected_lang.clone(),
+                                            music_confidence: self.segments[idx].music_confidence,
+                                            id_confidence: 0.0,
+                                            id_status: IdStatus::Unidentified,
+                                            transcript: String::new(),
+                                            candidates: Vec::new(),
+                                        };
+                                        self.segments.insert(idx + 1, second);
+                                        self.sync_time_inputs();
+                                    }
+                                }
+                                if let Some(idx) = delete_sel {
+                                    self.segments.remove(idx);
+                                    self.selected_idx = if self.segments.is_empty() {
+                                        None
+                                    } else {
+                                        Some(idx.min(self.segments.len() - 1))
+                                    };
+                                    self.sync_time_inputs();
+                                }
+                            });
+
+                            ui.add_space(8.0);
+
+                            match draw_export_panel(
+                                ui,
+                                s,
+                                self.settings.ui_lang,
+                                &mut self.settings.export,
+                                &self.segments,
+                                self.media.is_some(),
+                                self.is_busy,
+                                &mut self.copied_timer,
+                            ) {
+                                ExportAction::PickOutputFolder => {
+                                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                        self.settings.export.output_dir = dir;
+                                        save_settings(&self.settings);
+                                    }
+                                }
+                                ExportAction::RunExport => {
+                                    save_settings(&self.settings);
+                                    self.run_export();
+                                }
+                                ExportAction::None => {}
+                            }
+                        });
+                });
+            });
+        });
+
+        // Model Manager Modal
+        if self.show_models_modal {
+            match draw_model_manager(
+                ctx,
+                &mut self.show_models_modal,
+                self.settings.ui_lang,
+                s,
+                self.active_download.as_ref(),
+                &mut self.installed_cache,
+            ) {
+                ModelManagerAction::StartDownload(id) => self.start_model_download(id),
+                ModelManagerAction::CancelDownload => {
+                    self.download_cancel.store(true, Ordering::Relaxed);
+                }
+                ModelManagerAction::None => {}
+            }
+        }
+    }
+}
+
+fn spawn_worker<F>(tx: Sender<WorkerMsg>, f: F)
+where
+    F: FnOnce(&Sender<WorkerMsg>) + Send + 'static,
+{
+    std::thread::spawn(move || {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&tx))) {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("Unexpected worker panic");
+            let _ = tx.send(WorkerMsg::Error(format!("Internal worker error: {msg}")));
+        }
+    });
+}

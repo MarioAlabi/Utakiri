@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Utakiri
+Comment=Local AI singing stream song splitter & identifier by Malabi
+Exec=utakiri
+Icon=utakiri
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Video;
+Keywords=music;karaoke;stream;ai;whisper;splitter;chapters;

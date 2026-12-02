@@ -1,0 +1,964 @@
+use crate::models::repertoire_path;
+use crate::types::{IdStatus, TrackCandidate};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use strsim::normalized_levenshtein;
+
+/// Cached entry in local `$XDG_DATA_HOME/utakiri/repertoire.json` for fast offline matching.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepertoireEntry {
+    pub title: String,
+    pub artist: String,
+    pub lang: String,
+    pub lyrics_sample: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LrclibTrack {
+    #[serde(rename = "trackName")]
+    track_name: Option<String>,
+    #[serde(rename = "artistName")]
+    artist_name: Option<String>,
+    #[serde(rename = "albumName")]
+    album_name: Option<String>,
+    #[serde(rename = "plainLyrics")]
+    plain_lyrics: Option<String>,
+    #[serde(rename = "syncedLyrics")]
+    synced_lyrics: Option<String>,
+}
+
+/// Clean Whisper transcript by stripping music markers, timestamps, and bracketed cues.
+pub fn clean_transcript(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_brackets = false;
+    for ch in raw.chars() {
+        match ch {
+            '[' | '(' | '（' | '【' => in_brackets = true,
+            ']' | ')' | '）' | '】' => in_brackets = false,
+            '♪' | '♫' | '♬' | '★' | '☆' => {}
+            _ if !in_brackets => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Build a Google search URL for manual one-click verification in the user's browser.
+pub fn build_browser_search_url(transcript: &str, detected_lang: &str) -> String {
+    let cleaned = clean_transcript(transcript);
+    let snippet: String = cleaned.chars().take(48).collect();
+    let suffix = match detected_lang.to_lowercase().as_str() {
+        "ja" => "歌詞",
+        "ko" => "가사",
+        "es" => "letra",
+        _ => "lyrics",
+    };
+    let q = url_encode(&format!("\"{snippet}\" {suffix}"));
+    format!("https://www.google.com/search?q={q}")
+}
+
+/// Identify a song from transcribed live vocals using:
+/// 1) Local Repertoire cache
+/// 2) LRCLIB (with short multi-window fragments)
+/// 3) Genius public lyric search + iTunes official metadata normalization
+/// 4) Optional local Ollama refiner
+pub fn identify_from_lyrics(
+    transcript: &str,
+    detected_lang: &str,
+    use_online: bool,
+    use_ollama: bool,
+    ollama_model: &str,
+) -> (Vec<TrackCandidate>, IdStatus) {
+    let cleaned = clean_transcript(transcript);
+    if cleaned.chars().count() < 5 {
+        return (Vec::new(), IdStatus::Unidentified);
+    }
+
+    let cjk_frac = cjk_or_hangul_ratio(&cleaned);
+    let is_cjk_dominant = cjk_frac >= 0.25
+        || ((detected_lang.eq_ignore_ascii_case("ja") || detected_lang.eq_ignore_ascii_case("ko"))
+            && count_cjk_or_hangul(&cleaned) >= 6);
+    let query_source = if is_cjk_dominant {
+        purify_for_cjk_queries(&cleaned)
+    } else {
+        cleaned.clone()
+    };
+    let match_basis = if query_source.chars().count() >= 5 {
+        &query_source
+    } else {
+        &cleaned
+    };
+
+    let mut candidates = match_local_repertoire(match_basis);
+
+    if use_online {
+        let queries = build_search_queries(match_basis);
+        for query in &queries {
+            if let Ok(mut lrclib_hits) = query_lrclib(query, match_basis) {
+                candidates.append(&mut lrclib_hits);
+            }
+        }
+
+        // Also query Genius lyric search (catches J-Pop / K-Pop / anime / Vocaloid missing in LRCLIB)
+        let mut genius_votes: HashMap<(String, String), (usize, TrackCandidate)> = HashMap::new();
+        let mut seq = 0_usize;
+        for query in queries.iter().take(4) {
+            if let Ok(hits) = query_genius_lyrics(query) {
+                for mut hit in hits {
+                    if is_cjk_dominant
+                        && !has_cjk_or_hangul(&hit.title)
+                        && !has_cjk_or_hangul(&hit.artist)
+                    {
+                        hit.score *= 0.40;
+                    }
+                    let key = (hit.title.to_lowercase(), hit.artist.to_lowercase());
+                    genius_votes
+                        .entry(key)
+                        .and_modify(|(_, existing)| {
+                            existing.score = (existing.score + 0.08).min(0.78);
+                        })
+                        .or_insert_with(|| {
+                            seq += 1;
+                            (seq, hit)
+                        });
+                }
+            }
+        }
+
+        let mut ranked_genius: Vec<(usize, TrackCandidate)> = genius_votes.into_values().collect();
+        ranked_genius.sort_by(|a, b| b.1.score.total_cmp(&a.1.score).then_with(|| a.0.cmp(&b.0)));
+        let mut genius_list: Vec<TrackCandidate> = ranked_genius.into_iter().map(|(_, c)| c).collect();
+
+        // Cross-verify top Genius candidates against LRCLIB full lyrics when available
+        // so false-positive cyphers/articles get demoted and same-artist tracks are separated.
+        for cand in genius_list.iter_mut().take(8) {
+            match verify_candidate_with_lrclib(&cand.title, &cand.artist, match_basis) {
+                Ok(Some((lrc_sim, matched_artist))) if lrc_sim >= 0.32 => {
+                    cand.score = (0.58 + lrc_sim * 0.39).min(0.97);
+                    cand.source = "Genius + LRCLIB".to_string();
+                    if let Some(art) = matched_artist
+                        && !art.is_empty()
+                    {
+                        cand.artist = art;
+                    }
+                }
+                Ok(Some(_)) if match_basis.chars().count() >= 18 => {
+                    cand.score = (cand.score * 0.55).min(0.42);
+                }
+                _ => {
+                    // Unverified by LRCLIB: keep as LowConfidence so Ollama (if enabled) can double-check
+                    cand.score = cand.score.min(0.49);
+                }
+            }
+        }
+        genius_list.sort_by(|a, b| b.score.total_cmp(&a.score));
+
+        // Normalize top Genius hit via iTunes Search API when available
+        if let Some(top_g) = genius_list.first_mut()
+            && let Ok(Some((official_title, official_artist, album))) =
+                query_itunes_normalize(&top_g.title, &top_g.artist, detected_lang, is_cjk_dominant)
+        {
+            top_g.title = official_title;
+            top_g.artist = official_artist;
+            if album.is_some() {
+                top_g.album = album;
+            }
+            if !top_g.source.contains("iTunes") {
+                top_g.source = format!("{} + iTunes", top_g.source);
+            }
+            if top_g.source.contains("LRCLIB") {
+                top_g.score = (top_g.score + 0.04).min(0.98);
+            }
+        }
+
+        candidates.extend(genius_list);
+    }
+
+    // Deduplicate by lowercase (title, artist), keeping highest score
+    let mut dedup = deduplicate_candidates(candidates);
+
+    // Optional Ollama fallback/refiner if online sources returned weak or empty matches
+    let top_score = dedup.first().map(|c| c.score).unwrap_or(0.0);
+    if use_ollama
+        && top_score < 0.55
+        && let Ok(Some((llm_title, llm_artist))) =
+            query_ollama_song_guess(match_basis, detected_lang, ollama_model)
+    {
+        if use_online
+            && let Ok(mut verified) =
+                query_lrclib(&format!("{llm_title} {llm_artist}"), match_basis)
+        {
+            for v in &mut verified {
+                v.source = "Ollama+LRCLIB".to_string();
+                v.score = (v.score + 0.15).min(0.95);
+            }
+            dedup.extend(verified);
+        }
+        if use_online
+            && let Ok(Some((it_title, it_artist, album))) =
+                query_itunes_normalize(&llm_title, &llm_artist, detected_lang, is_cjk_dominant)
+        {
+            dedup.push(TrackCandidate {
+                title: it_title,
+                artist: it_artist,
+                album,
+                score: 0.65,
+                source: format!("Ollama ({ollama_model})+iTunes"),
+                snippet: match_basis.chars().take(120).collect(),
+            });
+        } else {
+            dedup.push(TrackCandidate {
+                title: llm_title,
+                artist: llm_artist,
+                album: None,
+                score: 0.52,
+                source: format!("Ollama ({ollama_model})"),
+                snippet: match_basis.chars().take(120).collect(),
+            });
+        }
+        dedup = deduplicate_candidates(dedup);
+    }
+
+    dedup.truncate(6);
+    let status = match dedup.first().map(|c| c.score) {
+        Some(s) if s >= 0.50 => IdStatus::Matched,
+        Some(_) => IdStatus::LowConfidence,
+        None => IdStatus::Unidentified,
+    };
+
+    (dedup, status)
+}
+
+/// Fallback: try identifying a song from the streamer's spoken intro right before singing starts.
+pub fn identify_from_spoken_intro(
+    spoken_intro: &str,
+    detected_lang: &str,
+    use_online: bool,
+    use_ollama: bool,
+    ollama_model: &str,
+) -> (Vec<TrackCandidate>, IdStatus) {
+    let cleaned = clean_transcript(spoken_intro);
+    if cleaned.chars().count() < 4 {
+        return (Vec::new(), IdStatus::Unidentified);
+    }
+    let mut candidates = Vec::new();
+
+    if use_ollama
+        && let Ok(Some((t, a))) = query_ollama_intro_guess(&cleaned, detected_lang, ollama_model)
+    {
+        if use_online
+            && let Ok(Some((it_t, it_a, album))) =
+                query_itunes_normalize(&t, &a, detected_lang, false)
+        {
+            candidates.push(TrackCandidate {
+                title: it_t,
+                artist: it_a,
+                album,
+                score: 0.64,
+                source: "Intro+Ollama+iTunes".to_string(),
+                snippet: cleaned.clone(),
+            });
+        } else {
+            candidates.push(TrackCandidate {
+                title: t,
+                artist: a,
+                album: None,
+                score: 0.54,
+                source: "Intro+Ollama".to_string(),
+                snippet: cleaned.clone(),
+            });
+        }
+    }
+
+    if use_online
+        && candidates.is_empty()
+        && let Ok(Some((it_t, it_a, album))) =
+            query_itunes_normalize(&cleaned, "", detected_lang, false)
+    {
+        candidates.push(TrackCandidate {
+            title: it_t,
+            artist: it_a,
+            album,
+            score: 0.46,
+            source: "Intro+iTunes".to_string(),
+            snippet: cleaned,
+        });
+    }
+
+    let status = match candidates.first().map(|c| c.score) {
+        Some(s) if s >= 0.50 => IdStatus::Matched,
+        Some(_) => IdStatus::LowConfidence,
+        None => IdStatus::Unidentified,
+    };
+    (candidates, status)
+}
+
+fn deduplicate_candidates(mut candidates: Vec<TrackCandidate>) -> Vec<TrackCandidate> {
+    let mut dedup: Vec<TrackCandidate> = Vec::new();
+    candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+    for cand in candidates {
+        let exists = dedup.iter().any(|x| {
+            x.title.eq_ignore_ascii_case(&cand.title)
+                && x.artist.eq_ignore_ascii_case(&cand.artist)
+        });
+        if !exists {
+            dedup.push(cand);
+        }
+    }
+    dedup
+}
+
+/// Save a confirmed song into `$XDG_DATA_HOME/utakiri/repertoire.json` for instant future matches.
+pub fn save_to_repertoire(title: &str, artist: &str, lang: &str, lyrics: &str) {
+    let title = title.trim();
+    let lyrics = clean_transcript(lyrics);
+    if title.is_empty() || lyrics.chars().count() < 8 {
+        return;
+    }
+
+    let path = repertoire_path();
+    let mut list = load_repertoire();
+    if let Some(existing) = list.iter_mut().find(|e| {
+        e.title.eq_ignore_ascii_case(title) && e.artist.eq_ignore_ascii_case(artist.trim())
+    }) {
+        if existing.lyrics_sample.len() < lyrics.len() {
+            existing.lyrics_sample = lyrics;
+        }
+    } else {
+        list.push(RepertoireEntry {
+            title: title.to_string(),
+            artist: artist.trim().to_string(),
+            lang: lang.to_string(),
+            lyrics_sample: lyrics,
+        });
+    }
+
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&list) {
+        let _ = fs::write(&path, json);
+    }
+}
+
+pub fn load_repertoire() -> Vec<RepertoireEntry> {
+    fs::read_to_string(repertoire_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn match_local_repertoire(cleaned_lyrics: &str) -> Vec<TrackCandidate> {
+    load_repertoire()
+        .into_iter()
+        .filter(|entry| !is_editorial_genius_entry(&entry.title, &entry.artist) && !is_cover_or_karaoke_track(&entry.title))
+        .filter_map(|entry| {
+            let score = lyric_similarity(cleaned_lyrics, &entry.lyrics_sample);
+            if score >= 0.35 {
+                Some(TrackCandidate {
+                    title: entry.title,
+                    artist: entry.artist,
+                    album: None,
+                    score: (score + 0.10).min(0.99),
+                    source: "Local Repertoire".to_string(),
+                    snippet: entry.lyrics_sample.chars().take(120).collect(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Build short high-precision phrases (8-12 chars / 3-4 words) plus mid/late windows
+/// so Whisper phonetic typos in long unspaced JA/KO strings don't break lyric search.
+fn build_search_queries(cleaned: &str) -> Vec<String> {
+    let chars: Vec<char> = cleaned.chars().collect();
+    let mut queries = Vec::new();
+    let take_slice = |start: usize, len: usize| -> String {
+        chars
+            .iter()
+            .skip(start)
+            .take(len)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+
+    if chars.len() <= 14 {
+        queries.push(cleaned.to_string());
+    } else {
+        // Very short opening hook (tolerates errors later in the verse)
+        queries.push(take_slice(0, 9));
+        queries.push(take_slice(0, 16));
+        let mid = chars.len() / 2;
+        queries.push(take_slice(mid.saturating_sub(6), 14));
+        if chars.len() > 45 {
+            queries.push(take_slice(chars.len() * 2 / 3, 14));
+        }
+    }
+    queries.retain(|q| q.chars().count() >= 5);
+    queries.dedup();
+    queries
+}
+
+/// Fetch LRCLIB lyrics for a candidate `(title, artist)` and return `(similarity, matched_artist)`.
+fn verify_candidate_with_lrclib(
+    title: &str,
+    artist: &str,
+    full_transcript: &str,
+) -> Result<Option<(f32, Option<String>)>, String> {
+    let clean_t = strip_all_parens(title);
+    let clean_a = strip_all_parens(artist);
+    let queries = [
+        format!("{} {}", clean_t, clean_a).trim().to_string(),
+        clean_t.clone(),
+    ];
+
+    let mut best: Option<(f32, Option<String>)> = None;
+    for q in queries {
+        if q.is_empty() {
+            continue;
+        }
+        let url = format!("https://lrclib.net/api/search?q={}", url_encode(&q));
+        let Ok(mut resp) = http_agent(8)
+            .get(&url)
+            .header("User-Agent", "Utakiri/0.1 (Malabi)")
+            .call()
+        else {
+            continue;
+        };
+        let Ok(body) = resp.body_mut().read_to_string() else {
+            continue;
+        };
+        let Ok(tracks) = serde_json::from_str::<Vec<LrclibTrack>>(&body) else {
+            continue;
+        };
+        for tr in tracks.into_iter().take(10) {
+            let lyrics_raw = tr
+                .plain_lyrics
+                .or_else(|| tr.synced_lyrics.map(|s| strip_lrc_timestamps(&s)))
+                .unwrap_or_default();
+            if lyrics_raw.trim().is_empty() {
+                continue;
+            }
+            let tr_artist = tr.artist_name.unwrap_or_default();
+            // If both artists are specified and completely different, prefer matching artist
+            let artist_ok = clean_a.is_empty()
+                || tr_artist.is_empty()
+                || strip_all_parens(&tr_artist).eq_ignore_ascii_case(&clean_a)
+                || tr_artist.to_lowercase().contains(&clean_a.to_lowercase())
+                || clean_a.to_lowercase().contains(&tr_artist.to_lowercase());
+            let mut sim = lyric_similarity(full_transcript, &lyrics_raw);
+            if !artist_ok {
+                sim *= 0.85;
+            }
+            let cand_art = if !tr_artist.trim().is_empty() {
+                Some(tr_artist.trim().to_string())
+            } else {
+                None
+            };
+            if best.as_ref().is_none_or(|(b, _)| sim > *b) {
+                best = Some((sim, cand_art));
+            }
+        }
+        if best.as_ref().is_some_and(|(b, _)| *b >= 0.35) {
+            break;
+        }
+    }
+    Ok(best)
+}
+
+fn is_cjk_or_hangul_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x309F // Hiragana
+        | 0x30A0..=0x30FF // Katakana
+        | 0x4E00..=0x9FFF // CJK Unified Ideographs
+        | 0xAC00..=0xD7AF // Hangul Syllables
+        | 0x3130..=0x318F // Hangul Compatibility Jamo
+    )
+}
+
+fn count_cjk_or_hangul(s: &str) -> usize {
+    s.chars().filter(|&c| is_cjk_or_hangul_char(c)).count()
+}
+
+fn has_cjk_or_hangul(s: &str) -> bool {
+    s.chars().any(is_cjk_or_hangul_char)
+}
+
+fn cjk_or_hangul_ratio(s: &str) -> f32 {
+    let alnum = s.chars().filter(|c| c.is_alphanumeric()).count();
+    if alnum == 0 {
+        return 0.0;
+    }
+    count_cjk_or_hangul(s) as f32 / alnum as f32
+}
+
+/// Remove ASCII count-ins ("one two three four") and English filler words when
+/// Japanese/Korean lyrics dominate so Genius/LRCLIB don't match English songs.
+fn purify_for_cjk_queries(cleaned: &str) -> String {
+    let kept: Vec<&str> = cleaned
+        .split_whitespace()
+        .filter(|tok| {
+            let has_non_ascii_word = tok.chars().any(is_cjk_or_hangul_char);
+            if has_non_ascii_word {
+                return true;
+            }
+            // Drop pure ASCII tokens (like "one", "two", "three", "four", "thank", "you")
+            !tok.chars().all(|c| c.is_ascii_alphanumeric() || c.is_ascii_punctuation())
+        })
+        .collect();
+
+    if kept.is_empty() {
+        cleaned.to_string()
+    } else {
+        kept.join(" ")
+    }
+}
+
+fn strip_all_parens(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0_u32;
+    for ch in s.chars() {
+        match ch {
+            '(' | '[' | '（' | '【' => depth += 1,
+            ')' | ']' | '）' | '】' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn http_agent(timeout_secs: u64) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(timeout_secs)))
+        .build()
+        .into()
+}
+
+fn query_lrclib(query: &str, full_transcript: &str) -> Result<Vec<TrackCandidate>, String> {
+    let encoded = url_encode(query);
+    let url = format!("https://lrclib.net/api/search?q={encoded}");
+    let body = http_agent(10)
+        .get(&url)
+        .header("User-Agent", "Utakiri/0.1 (Malabi)")
+        .call()
+        .map_err(|e| format!("LRCLIB request failed: {e}"))?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("LRCLIB read failed: {e}"))?;
+
+    let tracks: Vec<LrclibTrack> =
+        serde_json::from_str(&body).map_err(|e| format!("LRCLIB JSON error: {e}"))?;
+
+    let mut out = Vec::new();
+    for tr in tracks {
+        let Some(title) = tr.track_name.filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let artist = tr.artist_name.unwrap_or_default();
+        let lyrics_raw = tr
+            .plain_lyrics
+            .or_else(|| tr.synced_lyrics.map(|s| strip_lrc_timestamps(&s)))
+            .unwrap_or_default();
+        if lyrics_raw.trim().is_empty() {
+            continue;
+        }
+        let score = lyric_similarity(full_transcript, &lyrics_raw);
+        if score >= 0.25 {
+            out.push(TrackCandidate {
+                title,
+                artist,
+                album: tr.album_name,
+                score,
+                source: "LRCLIB".to_string(),
+                snippet: lyrics_raw
+                    .lines()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(" / "),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Query Genius public multi-search endpoint (matches inside lyrics across JA/KO/EN/ES).
+fn query_genius_lyrics(query: &str) -> Result<Vec<TrackCandidate>, String> {
+    let encoded = url_encode(query);
+    let url = format!("https://genius.com/api/search/multi?q={encoded}");
+    let body = http_agent(10)
+        .get(&url)
+        .header("User-Agent", "Utakiri/0.1 (Malabi)")
+        .call()
+        .map_err(|e| format!("Genius request failed: {e}"))?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Genius read failed: {e}"))?;
+
+    let root: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Genius JSON error: {e}"))?;
+
+    let mut out = Vec::new();
+    let Some(sections) = root["response"]["sections"].as_array() else {
+        return Ok(out);
+    };
+
+    for sec in sections {
+        let sec_type = sec["type"].as_str().unwrap_or("");
+        if sec_type != "lyric" && sec_type != "song" {
+            continue;
+        }
+        let Some(hits) = sec["hits"].as_array() else {
+            continue;
+        };
+        for (rank, hit) in hits.iter().take(4).enumerate() {
+            if hit["type"].as_str() != Some("song") {
+                continue;
+            }
+            let res = &hit["result"];
+            let Some(raw_title) = res["title"].as_str().filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            let artist = res["primary_artist"]["name"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let title = strip_genius_annotations(raw_title);
+            if title.is_empty() || is_editorial_genius_entry(&title, &artist) {
+                continue;
+            }
+            let snippet = hit["highlights"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|h| h["value"].as_str())
+                .unwrap_or(query)
+                .to_string();
+
+            let base_score = if sec_type == "lyric" { 0.68 } else { 0.56 };
+            let score = (base_score - rank as f32 * 0.08).max(0.35);
+
+            out.push(TrackCandidate {
+                title,
+                artist,
+                album: None,
+                score,
+                source: "Genius".to_string(),
+                snippet,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn is_editorial_genius_entry(title: &str, artist: &str) -> bool {
+    if title.chars().count() > 75 {
+        return true;
+    }
+    let artist_l = artist.to_lowercase();
+    if artist_l == "genius"
+        || artist_l.starts_with("genius ")
+        || artist_l.contains("translations")
+        || artist_l.contains("romanizations")
+    {
+        return true;
+    }
+    let title_l = title.to_lowercase();
+    for marker in [
+        "[インタビュー]",
+        "[interview]",
+        "interview",
+        "tracklist",
+        "credits",
+        "album art",
+        "lyrics meaning",
+        "について語ります",
+        "最新作のリリース",
+    ] {
+        if title_l.contains(marker) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Normalize a candidate title & artist using Apple's free iTunes Search API.
+fn query_itunes_normalize(
+    title: &str,
+    artist: &str,
+    lang: &str,
+    cjk_required: bool,
+) -> Result<Option<(String, String, Option<String>)>, String> {
+    let term = if artist.trim().is_empty() {
+        title.trim().to_string()
+    } else {
+        format!("{} {}", title.trim(), artist.trim())
+    };
+    if term.chars().count() < 2 {
+        return Ok(None);
+    }
+    let country = match lang.to_lowercase().as_str() {
+        "ja" => "jp",
+        "ko" => "kr",
+        "es" => "es",
+        _ => "us",
+    };
+    let url = format!(
+        "https://itunes.apple.com/search?term={}&entity=song&limit=3&country={country}",
+        url_encode(&term)
+    );
+    let body = http_agent(8)
+        .get(&url)
+        .header("User-Agent", "Utakiri/0.1 (Malabi)")
+        .call()
+        .map_err(|e| format!("iTunes request failed: {e}"))?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("iTunes read failed: {e}"))?;
+
+    let root: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("iTunes JSON error: {e}"))?;
+    let Some(results) = root["results"].as_array() else {
+        return Ok(None);
+    };
+
+    let orig_artist_l = strip_all_parens(artist).to_lowercase();
+    for item in results {
+        let Some(track) = item["trackName"].as_str().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        if is_cover_or_karaoke_track(track) {
+            continue;
+        }
+        let it_artist = item["artistName"].as_str().unwrap_or("").trim();
+        if is_cover_or_karaoke_track(it_artist) {
+            continue;
+        }
+        if cjk_required && !has_cjk_or_hangul(track) && !has_cjk_or_hangul(it_artist) {
+            continue;
+        }
+        // Only adopt iTunes artist when input artist was empty or matches reasonably
+        let final_artist = if orig_artist_l.is_empty()
+            || it_artist.to_lowercase().contains(&orig_artist_l)
+            || orig_artist_l.contains(&it_artist.to_lowercase())
+        {
+            if it_artist.is_empty() { artist.trim().to_string() } else { it_artist.to_string() }
+        } else {
+            artist.trim().to_string()
+        };
+        let album = item["collectionName"].as_str().map(|s| s.trim().to_string());
+        return Ok(Some((track.trim().to_string(), final_artist, album)));
+    }
+    Ok(None)
+}
+
+fn is_cover_or_karaoke_track(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    for marker in [
+        "オルゴール",
+        "originally performed by",
+        "music box",
+        "karaoke",
+        "off vocal",
+        "instrumental",
+        "piano ver",
+        "cover by",
+        "tribute",
+    ] {
+        if lower.contains(marker) {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_genius_annotations(title: &str) -> String {
+    let mut cleaned = title.trim().to_string();
+    for noise in [
+        "(Romanized)",
+        "[Romanized]",
+        "(English Translation)",
+        "[English Translation]",
+        "(Traducción al Español)",
+    ] {
+        cleaned = cleaned.replace(noise, "");
+    }
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn query_ollama_song_guess(
+    lyrics: &str,
+    lang: &str,
+    model: &str,
+) -> Result<Option<(String, String)>, String> {
+    let prompt = format!(
+        "These lyrics were transcribed from a live singing stream (language: {lang}, so there may be small phonetic errors). Identify the song title and artist. Reply strictly as JSON: {{\"title\":\"...\",\"artist\":\"...\"}}\n\nLyrics:\n{lyrics}"
+    );
+    run_ollama_json(&prompt, model)
+}
+
+fn query_ollama_intro_guess(
+    spoken: &str,
+    lang: &str,
+    model: &str,
+) -> Result<Option<(String, String)>, String> {
+    let prompt = format!(
+        "A streamer spoke right before starting a song (language: {lang}). Extract the song title and artist if she announced it; otherwise reply empty strings. Strictly JSON: {{\"title\":\"...\",\"artist\":\"...\"}}\n\nSpeech:\n{spoken}"
+    );
+    run_ollama_json(&prompt, model)
+}
+
+fn run_ollama_json(prompt: &str, model: &str) -> Result<Option<(String, String)>, String> {
+    let payload = serde_json::json!({
+        "model": model,
+        "prompt": prompt,
+        "stream": false,
+        "format": "json"
+    });
+
+    let body = http_agent(30)
+        .post("http://127.0.0.1:11434/api/generate")
+        .send_json(&payload)
+        .map_err(|e| format!("Ollama unreachable: {e}"))?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Ollama read error: {e}"))?;
+
+    let root: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ollama JSON error: {e}"))?;
+    let resp_text = root["response"].as_str().unwrap_or("");
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(resp_text)
+        && let (Some(t), Some(a)) = (parsed["title"].as_str(), parsed["artist"].as_str())
+        && !t.trim().is_empty()
+    {
+        return Ok(Some((t.trim().to_string(), a.trim().to_string())));
+    }
+    Ok(None)
+}
+
+/// Compare short live-sung transcript against full song lyrics using character trigram
+/// containment (works across Japanese/Korean/English/Spanish without word segmentation)
+/// plus best sliding-window Levenshtein similarity.
+pub fn lyric_similarity(transcript: &str, full_lyrics: &str) -> f32 {
+    let q = normalize_for_match(transcript);
+    let doc = normalize_for_match(full_lyrics);
+    if q.chars().count() < 4 || doc.chars().count() < 4 {
+        return 0.0;
+    }
+
+    let q_grams = char_trigrams(&q);
+    let d_grams = char_trigrams(&doc);
+    if q_grams.is_empty() {
+        return 0.0;
+    }
+    let hits = q_grams.iter().filter(|g| d_grams.contains(*g)).count();
+    let trigram_recall = hits as f32 / q_grams.len() as f32;
+
+    let q_head: String = q.chars().take(36).collect();
+    let mut best_line = 0.0_f32;
+    for line in full_lyrics.lines() {
+        let nl = normalize_for_match(line);
+        if nl.chars().count() >= 4 {
+            let sim = normalized_levenshtein(&q_head, &nl) as f32;
+            if sim > best_line {
+                best_line = sim;
+            }
+        }
+    }
+
+    (trigram_recall * 0.7 + best_line * 0.3).clamp(0.0, 1.0)
+}
+
+fn normalize_for_match(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn char_trigrams(s: &str) -> HashSet<String> {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() < 3 {
+        return HashSet::from([s.to_string()]);
+    }
+    chars.windows(3).map(|w| w.iter().collect()).collect()
+}
+
+fn strip_lrc_timestamps(lrc: &str) -> String {
+    lrc.lines()
+        .map(|line| {
+            let mut rest = line.trim();
+            while rest.starts_with('[')
+                && let Some(end) = rest.find(']')
+            {
+                rest = rest[end + 1..].trim();
+            }
+            rest
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trigram_similarity_matches_japanese_and_korean() {
+        let lyrics = "沈むように溶けてゆくように\n二人だけの空が広がる夜に\nさよならだけだった";
+        let heard = "沈むように溶けてゆくように 二人だけの空";
+        let score = lyric_similarity(heard, lyrics);
+        assert!(score > 0.65, "expected high match, got {score}");
+
+        let ko_lyrics = "너의 그 한 마디 말도 그 웃음도\n나에겐 커다란 의미";
+        let ko_heard = "너의 그 한마디 말도 그 웃음도";
+        assert!(lyric_similarity(ko_heard, ko_lyrics) > 0.60);
+    }
+
+    #[test]
+    fn purifies_ascii_countins_from_japanese_lyrics() {
+        let mixed = "One two three four ほにゃらら 唱えろ ブリキノダンス";
+        let pure = purify_for_cjk_queries(mixed);
+        assert_eq!(pure, "ほにゃらら 唱えろ ブリキノダンス");
+        assert!(cjk_or_hangul_ratio(mixed) >= 0.25);
+    }
+
+    #[test]
+    fn filters_genius_editorial_interviews() {
+        assert!(is_editorial_genius_entry(
+            "[インタビュー] 世界を魅了し続けるTravis Japan が、最新作のリリースと音楽について語ります。",
+            "Genius Japan"
+        ));
+        assert!(!is_editorial_genius_entry("フライデー・ナイト", "なとり"));
+    }
+
+    #[test]
+    fn strips_genius_romanized_suffixes_and_builds_browser_url() {
+        assert_eq!(
+            strip_genius_annotations("夜に駆ける (Yoru Ni Kakeru) (Romanized)"),
+            "夜に駆ける (Yoru Ni Kakeru)"
+        );
+        let url = build_browser_search_url("沈むように溶けてゆくように", "ja");
+        assert!(url.starts_with("https://www.google.com/search?q="));
+        assert!(url.contains("%E6%AD%8C%E8%A9%9E")); // 歌詞
+    }
+}

@@ -1,0 +1,56 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod ai;
+mod i18n;
+mod media;
+mod models;
+mod theme;
+mod types;
+mod ui;
+mod video;
+
+use eframe::egui;
+use std::path::PathBuf;
+use ui::UtakiriApp;
+
+fn main() -> eframe::Result<()> {
+    // `winit` 0.30 only implements external file drag-and-drop on X11, not Wayland.
+    // Removing `WAYLAND_DISPLAY` when XWayland `DISPLAY` is available enables DnD in KDE/GNOME.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("DISPLAY").is_some() {
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    }
+
+    // `rfd` with `xdg-portal` + `tokio` uses zbus on a Tokio 1.x reactor.
+    #[cfg(target_os = "linux")]
+    let _rt_guard = {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("Failed starting Tokio runtime");
+        Box::leak(Box::new(rt)).enter()
+    };
+
+    let initial_file = std::env::args_os().nth(1).map(PathBuf::from);
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Utakiri — by Malabi")
+            .with_inner_size([1240.0, 820.0])
+            .with_min_inner_size([960.0, 660.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Utakiri",
+        options,
+        Box::new(move |cc| {
+            let mut app = UtakiriApp::new(cc);
+            if let Some(path) = initial_file.clone().filter(|p| p.exists()) {
+                app.load_media_file(path);
+            }
+            Ok(Box::new(app))
+        }),
+    )
+}

@@ -1,0 +1,7 @@
+/target/
+/AppDir/
+/flatpak-build/
+/flatpak-repo/
+/releases/
+**/*.rs.bk
+.DS_Store
