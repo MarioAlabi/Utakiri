@@ -21,8 +21,8 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/usr/bin" "$APP_DIR/usr/lib"
 
 cp "$ROOT_DIR/target/release/utakiri" "$APP_DIR/usr/bin/utakiri"
-# Copy ONNX Runtime shared libraries bundled by ort
-find "$ROOT_DIR/target/release" -maxdepth 1 -name "libonnxruntime*.so*" -exec cp -P {} "$APP_DIR/usr/lib/" \;
+# Copy ONNX Runtime & WebGPU Dawn shared libraries bundled by ort (dereference symlinks)
+find "$ROOT_DIR/target/release" -maxdepth 1 \( -name "libonnxruntime*.so*" -o -name "libwebgpu_dawn.so*" \) -exec cp -L {} "$APP_DIR/usr/lib/" \;
 
 cp "$ROOT_DIR/packaging/utakiri.desktop" "$APP_DIR/utakiri.desktop"
 cp "$ROOT_DIR/packaging/utakiri.png" "$APP_DIR/utakiri.png"

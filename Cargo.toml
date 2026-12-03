@@ -1,13 +1,13 @@
 [package]
 name = "utakiri"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "Local AI singing stream song splitter, lyric identifier, and chapter exporter by Malabi"
 license = "MIT"
 
 [dependencies]
 eframe = "0.31"
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "copy-dylibs", "ndarray"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "copy-dylibs", "ndarray", "webgpu"] }
 ndarray = "0.17"
 ureq = { version = "3", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
@@ -16,6 +16,8 @@ dirs = "6"
 rustfft = "6"
 strsim = "0.11"
 whisper-rs = { version = "0.16", features = ["vulkan"] }
+keyring = "4"
+base64 = "0.23"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }

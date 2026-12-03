@@ -148,7 +148,31 @@ impl SongSegment {
     }
 }
 
-/// Parameters controlling singing-vs-speech segmentation.
+/// Web search backend used for AI-assisted rescue and multi-language lyric fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum WebSearchProvider {
+    #[default]
+    Builtin,
+    Searxng,
+    Brave,
+    Serper,
+}
+
+impl WebSearchProvider {
+    pub const ALL: [Self; 4] = [Self::Builtin, Self::Searxng, Self::Brave, Self::Serper];
+
+    pub fn label(self, lang: UiLang) -> &'static str {
+        match (self, lang) {
+            (Self::Builtin, UiLang::Es) => "Integrado (Yahoo JP + YouTube)",
+            (Self::Builtin, UiLang::En) => "Built-in (Yahoo JP + YouTube)",
+            (Self::Searxng, _) => "SearXNG (JSON)",
+            (Self::Brave, _) => "Brave Search API",
+            (Self::Serper, _) => "Serper.dev (Google API)",
+        }
+    }
+}
+
+/// Parameters controlling singing-vs-speech segmentation & song identification.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DetectionConfig {
@@ -162,20 +186,34 @@ pub struct DetectionConfig {
     pub max_gap_secs: f64,
     /// Padding added around segment edges (seconds).
     pub edge_padding_secs: f64,
-    /// Optional Kim Vocal 2 vocal isolation before Whisper transcription.
+    /// Allow Kim Vocal 2 vocal isolation (used on Pass 2 in Fast-Pass mode, or upfront when `fast_pass == false`).
     pub isolate_vocals: bool,
+    /// Fast-Pass two-stage pipeline: run Whisper GPU directly first; run Kim Vocal 2 + 2nd window only on unresolved segments.
+    pub fast_pass: bool,
     /// Which Whisper model tier to use for lyrics transcription.
     pub whisper_model: ModelId,
     /// Language hint for Whisper (Auto supports JA/KO/EN/ES switching).
     pub language_hint: SingingLanguageHint,
     /// Offset into the song (seconds) where the 30s identification window begins.
     pub lyric_probe_offset_secs: f64,
-    /// Whether to query LRCLIB + Genius online for lyric matching.
+    /// Whether to query LRCLIB + Genius + web sources online for lyric matching.
     pub use_lrclib: bool,
-    /// Whether to use local Ollama (localhost:11434) as fallback/refiner.
+    /// Whether to use Ollama (local or LAN host) + Web rescue as fallback/refiner.
     pub use_ollama: bool,
+    /// Base URL for Ollama server (default `http://127.0.0.1:11434`).
+    pub ollama_url: String,
     /// Ollama model name if enabled.
     pub ollama_model: String,
+    /// Search engine backend used for AI web rescue & cross-language lyrics lookup.
+    pub web_search_provider: WebSearchProvider,
+    /// SearXNG base URL (e.g. `http://192.168.110.200:8888`).
+    pub searxng_url: String,
+    /// Final fallback: call Gemini with Google Search Grounding (and optional short audio clip) if still < 50%.
+    pub use_gemini: bool,
+    /// Gemini model id (default `gemini-2.5-flash`).
+    pub gemini_model: String,
+    /// Send a short ~18s WAV clip to Gemini when Whisper produced too little text (< 14 chars).
+    pub gemini_send_audio: bool,
     /// Translate / annotate Japanese & Korean song titles into UI language (ES/EN).
     pub translate_titles: bool,
 }
@@ -188,13 +226,20 @@ impl Default for DetectionConfig {
             min_song_secs: 45.0,
             max_gap_secs: 14.0,
             edge_padding_secs: 1.5,
-            isolate_vocals: false,
+            isolate_vocals: true,
+            fast_pass: true,
             whisper_model: ModelId::WhisperSmall,
             language_hint: SingingLanguageHint::Auto,
             lyric_probe_offset_secs: 20.0,
             use_lrclib: true,
             use_ollama: false,
-            ollama_model: "qwen2.5:14b".to_string(),
+            ollama_url: "http://127.0.0.1:11434".to_string(),
+            ollama_model: "qwen3.5:9b".to_string(),
+            web_search_provider: WebSearchProvider::Builtin,
+            searxng_url: String::new(),
+            use_gemini: false,
+            gemini_model: "gemini-2.5-flash".to_string(),
+            gemini_send_audio: true,
             translate_titles: true,
         }
     }
@@ -417,5 +462,34 @@ mod tests {
         assert_eq!(format_timestamp(3725.0), "01:02:05");
         assert_eq!(parse_timestamp("03:15"), Some(195.0));
         assert_eq!(parse_timestamp("01:02:05"), Some(3725.0));
+    }
+
+    #[test]
+    fn detection_config_deserializes_v012_payloads_with_v013_defaults() {
+        let legacy = r#"{
+            "auto_identify": true,
+            "music_threshold": 0.4,
+            "min_song_secs": 45.0,
+            "max_gap_secs": 14.0,
+            "edge_padding_secs": 1.5,
+            "isolate_vocals": false,
+            "whisper_model": "WhisperSmall",
+            "language_hint": "Auto",
+            "lyric_probe_offset_secs": 20.0,
+            "use_lrclib": true,
+            "use_ollama": false,
+            "ollama_model": "qwen2.5:14b",
+            "translate_titles": true
+        }"#;
+        let cfg: DetectionConfig = serde_json::from_str(legacy).expect("legacy JSON should load");
+        assert!(cfg.auto_identify);
+        assert!(!cfg.isolate_vocals);
+        assert!(cfg.fast_pass);
+        assert_eq!(cfg.ollama_url, "http://127.0.0.1:11434");
+        assert_eq!(cfg.ollama_model, "qwen2.5:14b");
+        assert_eq!(cfg.web_search_provider, WebSearchProvider::Builtin);
+        assert!(!cfg.use_gemini);
+        assert_eq!(cfg.gemini_model, "gemini-2.5-flash");
+        assert!(cfg.gemini_send_audio);
     }
 }

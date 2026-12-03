@@ -1,9 +1,44 @@
 use crate::models::repertoire_path;
-use crate::types::{IdStatus, TrackCandidate};
+use crate::secrets::{SecretKind, get_secret};
+use crate::types::{IdStatus, TrackCandidate, WebSearchProvider};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use strsim::normalized_levenshtein;
+
+/// Runtime options controlling multi-stage song identification & metadata translation.
+#[derive(Debug, Clone)]
+pub struct IdentifyOptions<'a> {
+    pub use_online: bool,
+    /// When `false` (Fast-Pass stage 1), skips heavy Web/Ollama/Gemini rescue.
+    pub allow_heavy_rescue: bool,
+    pub use_ollama: bool,
+    pub ollama_url: &'a str,
+    pub ollama_model: &'a str,
+    pub web_search_provider: WebSearchProvider,
+    pub searxng_url: &'a str,
+    pub use_gemini: bool,
+    pub gemini_model: &'a str,
+    pub audio_wav_bytes: Option<&'a [u8]>,
+}
+
+impl<'a> Default for IdentifyOptions<'a> {
+    fn default() -> Self {
+        Self {
+            use_online: true,
+            allow_heavy_rescue: true,
+            use_ollama: false,
+            ollama_url: "http://127.0.0.1:11434",
+            ollama_model: "qwen3.5:9b",
+            web_search_provider: WebSearchProvider::Builtin,
+            searxng_url: "",
+            use_gemini: false,
+            gemini_model: "gemini-2.5-flash",
+            audio_wav_bytes: None,
+        }
+    }
+}
 
 /// Cached entry in local `$XDG_DATA_HOME/utakiri/repertoire.json` for fast offline matching.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,20 +63,37 @@ struct LrclibTrack {
     synced_lyrics: Option<String>,
 }
 
-/// Clean Whisper transcript by stripping music markers, timestamps, and bracketed cues.
+/// Clean Whisper transcript by stripping music markers, timestamps, `*...*` cues, and bracketed tags.
 pub fn clean_transcript(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut in_brackets = false;
+    let mut in_asterisks = false;
     for ch in raw.chars() {
         match ch {
+            '*' => in_asterisks = !in_asterisks,
             '[' | '(' | '（' | '【' => in_brackets = true,
             ']' | ')' | '）' | '】' => in_brackets = false,
             '♪' | '♫' | '♬' | '★' | '☆' => {}
-            _ if !in_brackets => out.push(ch),
+            _ if !in_brackets && !in_asterisks => out.push(ch),
             _ => {}
         }
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Clean Whisper transcript while preserving `\n` line boundaries between multi-window probes.
+pub fn clean_transcript_preserving_lines(raw: &str) -> String {
+    raw.lines()
+        .map(clean_transcript)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// True when `cleaned` contains enough real lyrical content (not just `"1 2 3 4"` count-ins).
+pub fn has_substantial_lyrics(cleaned: &str) -> bool {
+    let meaningful_chars = cleaned.chars().filter(|c| c.is_alphabetic()).count();
+    meaningful_chars >= 8 && cleaned.chars().count() >= 12
 }
 
 /// Build a Google search URL for manual one-click verification in the user's browser.
@@ -58,11 +110,8 @@ pub fn build_browser_search_url(transcript: &str, detected_lang: &str) -> String
     format!("https://www.google.com/search?q={q}")
 }
 
-/// Identify a song from transcribed live vocals using:
-/// 1) Local Repertoire cache
-/// 2) LRCLIB (with short multi-window fragments)
-/// 3) Genius public lyric search + iTunes official metadata normalization
-/// 4) Optional local Ollama refiner
+/// Convenience wrapper for callers using basic boolean flags and local Ollama URL.
+#[cfg(test)]
 pub fn identify_from_lyrics(
     transcript: &str,
     detected_lang: &str,
@@ -70,8 +119,29 @@ pub fn identify_from_lyrics(
     use_ollama: bool,
     ollama_model: &str,
 ) -> (Vec<TrackCandidate>, IdStatus) {
+    let opts = IdentifyOptions {
+        use_online,
+        use_ollama,
+        ollama_model,
+        ..IdentifyOptions::default()
+    };
+    identify_from_lyrics_with_options(transcript, detected_lang, &opts)
+}
+
+/// Identify a song from transcribed live vocals using:
+/// 1) Local Repertoire cache
+/// 2) LRCLIB + Genius (all unverified Genius hits strictly capped `<= 0.49`) + iTunes normalization
+/// 3) Optional Level 2 multi-language Web rescue (`Builtin` / `SearXNG` / `Brave` / `Serper`)
+/// 4) Optional Ollama (grounded with web snippets) & Gemini final fallback (with objective lyric check)
+pub fn identify_from_lyrics_with_options(
+    transcript: &str,
+    detected_lang: &str,
+    opts: &IdentifyOptions<'_>,
+) -> (Vec<TrackCandidate>, IdStatus) {
+    let cleaned_lines = clean_transcript_preserving_lines(transcript);
     let cleaned = clean_transcript(transcript);
-    if cleaned.chars().count() < 5 {
+    let has_audio_clip = opts.audio_wav_bytes.is_some_and(|b| !b.is_empty());
+    if cleaned.chars().count() < 5 && !(opts.use_gemini && opts.allow_heavy_rescue && has_audio_clip) {
         return (Vec::new(), IdStatus::Unidentified);
     }
 
@@ -89,14 +159,33 @@ pub fn identify_from_lyrics(
     } else {
         &cleaned
     };
+    let match_with_lines = if is_cjk_dominant {
+        cleaned_lines
+            .lines()
+            .map(purify_for_cjk_queries)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        cleaned_lines.clone()
+    };
+    let match_multi = if match_with_lines.chars().count() >= 5 {
+        &match_with_lines
+    } else {
+        match_basis
+    };
 
-    let mut candidates = match_local_repertoire(match_basis);
+    let mut candidates = if match_basis.chars().count() >= 5 {
+        match_local_repertoire(match_multi)
+    } else {
+        Vec::new()
+    };
 
-    if use_online {
+    if opts.use_online && match_basis.chars().count() >= 5 {
         let use_word_windows = !is_cjk_dominant && !has_cjk_or_hangul(match_basis);
-        let queries = build_search_queries(match_basis, use_word_windows);
+        let queries = build_multi_chunk_queries(match_multi, use_word_windows);
         for query in &queries {
-            if let Ok(mut lrclib_hits) = query_lrclib(query, match_basis) {
+            if let Ok(mut lrclib_hits) = query_lrclib(query, match_multi) {
                 candidates.append(&mut lrclib_hits);
             }
         }
@@ -131,32 +220,10 @@ pub fn identify_from_lyrics(
         ranked_genius.sort_by(|a, b| b.1.score.total_cmp(&a.1.score).then_with(|| a.0.cmp(&b.0)));
         let mut genius_list: Vec<TrackCandidate> = ranked_genius.into_iter().map(|(_, c)| c).collect();
 
-        // Cross-verify top Genius candidates against LRCLIB full lyrics when available
-        // so false-positive cyphers/articles get demoted and same-artist tracks are separated.
-        for cand in genius_list.iter_mut().take(8) {
-            match verify_candidate_with_lrclib(&cand.title, &cand.artist, match_basis) {
-                Ok(Some((lrc_sim, matched_artist))) if lrc_sim >= 0.32 => {
-                    cand.score = (0.58 + lrc_sim * 0.39).min(0.97);
-                    cand.source = "Genius + LRCLIB".to_string();
-                    if let Some(art) = matched_artist
-                        && !art.is_empty()
-                    {
-                        cand.artist = art;
-                    }
-                }
-                Ok(Some(_)) if match_basis.chars().count() >= 18 => {
-                    cand.score = (cand.score * 0.55).min(0.42);
-                }
-                _ => {
-                    // Unverified by LRCLIB: keep as LowConfidence so Ollama (if enabled) can double-check
-                    cand.score = cand.score.min(0.49);
-                }
-            }
-        }
-        genius_list.sort_by(|a, b| b.score.total_cmp(&a.score));
+        // Cross-verify top Genius candidates against LRCLIB and cap EVERY unverified
+        // Genius candidate <= 0.49 BEFORE sorting so rank #9+ guesses cannot bypass rescue.
+        verify_and_cap_genius_candidates(&mut genius_list, match_multi);
 
-        // Normalize top Genius hit via iTunes Search API when available, preserving any
-        // international/English title annotation Genius already found (e.g. `プロポーズ (Propose)`).
         if let Some(top_g) = genius_list.first_mut()
             && let Ok(Some((official_title, official_artist, album))) =
                 query_itunes_normalize(&top_g.title, &top_g.artist, detected_lang, is_cjk_dominant)
@@ -181,83 +248,125 @@ pub fn identify_from_lyrics(
         candidates.extend(genius_list);
     }
 
-    // Deduplicate by lowercase (title, artist), keeping highest score
     let mut dedup = deduplicate_candidates(candidates);
 
-    // Level 2 rescue for underground / Vocaloid / Utaite / indie Japanese songs missing in
-    // Genius/LRCLIB/iTunes: discover title via Yahoo JP lyric web search and verify via VocaDB/UtaiteDB/LRCLIB.
-    let top_before_web = dedup.first().map(|c| c.score).unwrap_or(0.0);
-    if use_online && is_cjk_dominant && top_before_web < 0.50 {
-        let web_hits = search_japanese_web_fallback(match_basis);
-        if !web_hits.is_empty() {
-            dedup.extend(web_hits);
+    // Stage 2 heavy rescue (skipped on Fast-Pass pass 1 so easy tracks finish in ~1-2s)
+    if opts.allow_heavy_rescue {
+        let mut web_context_hits: Vec<WebSearchHit> = Vec::new();
+        let top_before_web = dedup.first().map(|c| c.score).unwrap_or(0.0);
+
+        if opts.use_online && top_before_web < 0.50 && match_basis.chars().count() >= 5 {
+            let (web_cands, raw_hits) = search_web_rescue(
+                match_multi,
+                detected_lang,
+                is_cjk_dominant,
+                opts.web_search_provider,
+                opts.searxng_url,
+            );
+            web_context_hits = raw_hits;
+            if !web_cands.is_empty() {
+                dedup.extend(web_cands);
+                dedup = deduplicate_candidates(dedup);
+            }
+        }
+
+        // Ollama fallback/refiner grounded with web snippets + strict lyric verification
+        let top_before_ollama = dedup.first().map(|c| c.score).unwrap_or(0.0);
+        if opts.use_ollama && top_before_ollama < 0.50 && match_basis.chars().count() >= 5 {
+            if opts.use_online && web_context_hits.is_empty() {
+                let focus_hook = build_multi_chunk_queries(
+                    match_multi,
+                    !is_cjk_dominant && !has_cjk_or_hangul(match_multi),
+                )
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| match_basis.to_string());
+                let q = build_web_lyric_query(&focus_hook, detected_lang, is_cjk_dominant);
+                web_context_hits =
+                    search_web_snippets(&q, opts.web_search_provider, opts.searxng_url, is_cjk_dominant);
+            }
+            if let Ok(Some((llm_title, llm_artist))) = query_ollama_song_guess(
+                match_multi,
+                detected_lang,
+                opts.ollama_url,
+                opts.ollama_model,
+                &web_context_hits,
+            ) {
+                let source_tag = format!("Ollama ({})", opts.ollama_model);
+                let verified = verify_llm_proposal(
+                    &llm_title,
+                    &llm_artist,
+                    match_multi,
+                    detected_lang,
+                    is_cjk_dominant,
+                    opts.use_online,
+                    opts.web_search_provider,
+                    opts.searxng_url,
+                    &source_tag,
+                    &web_context_hits,
+                    false,
+                );
+                dedup.extend(verified);
+                dedup = deduplicate_candidates(dedup);
+            }
+        }
+
+        // Announcement-in-chatter check (e.g. "これを歌いますわ 君とぬいぐるみ" inside win1)
+        if dedup.first().map(|c| c.score).unwrap_or(0.0) < 0.50
+            && let Some(first_line) = cleaned_lines.lines().next()
+            && looks_like_song_announcement(first_line)
+        {
+            let mut intro_hits = check_spoken_announcement_against_candidates(
+                first_line,
+                &dedup,
+                &web_context_hits,
+                detected_lang,
+                is_cjk_dominant,
+                opts,
+            );
+            if !intro_hits.is_empty() {
+                dedup.append(&mut intro_hits);
+                dedup = deduplicate_candidates(dedup);
+            }
+        }
+
+        // Final fallback: Gemini + Google Search Grounding (and optional short WAV audio clip)
+        let top_before_gemini = dedup.first().map(|c| c.score).unwrap_or(0.0);
+        if opts.use_gemini
+            && top_before_gemini < 0.50
+            && let Ok(Some(gem)) = query_gemini_song_guess(
+                match_multi,
+                detected_lang,
+                opts.gemini_model,
+                opts.audio_wav_bytes,
+            )
+        {
+            let source_tag = format!("Gemini ({})", opts.gemini_model);
+            let verified = verify_llm_proposal(
+                &gem.title,
+                &gem.artist,
+                match_multi,
+                detected_lang,
+                is_cjk_dominant,
+                opts.use_online,
+                opts.web_search_provider,
+                opts.searxng_url,
+                &source_tag,
+                &gem.grounding_hits,
+                gem.grounded && (has_audio_clip || match_basis.chars().count() < 18),
+            );
+            dedup.extend(verified);
             dedup = deduplicate_candidates(dedup);
         }
     }
 
-    // Optional Ollama fallback/refiner if verified online sources returned weak or empty matches.
-    // Note: iTunes metadata alone does NOT verify lyrics, so unverified Ollama guesses stay < 0.50.
-    let top_score = dedup.first().map(|c| c.score).unwrap_or(0.0);
-    if use_ollama
-        && top_score < 0.50
-        && let Ok(Some((llm_title, llm_artist))) =
-            query_ollama_song_guess(match_basis, detected_lang, ollama_model)
-    {
-        let mut ollama_verified = false;
-        if use_online
-            && let Ok(mut verified) =
-                query_lrclib(&format!("{llm_title} {llm_artist}"), match_basis)
-        {
-            for v in &mut verified {
-                v.source = "Ollama+LRCLIB".to_string();
-                v.score = (v.score + 0.12).min(0.95);
-                if v.score >= 0.50 {
-                    ollama_verified = true;
-                }
-            }
-            dedup.extend(verified);
-        }
-        if use_online
-            && !ollama_verified
-            && let Ok(voca_hits) =
-                query_vocadb_candidates("https://vocadb.net", "VocaDB", &llm_title, match_basis)
-        {
-            for mut v in voca_hits {
-                if v.score >= 0.50 {
-                    v.source = format!("Ollama ({ollama_model})+VocaDB");
-                    ollama_verified = true;
-                }
-                dedup.push(v);
-            }
-        }
-        if !ollama_verified {
-            if use_online
-                && let Ok(Some((it_title, it_artist, album))) =
-                    query_itunes_normalize(&llm_title, &llm_artist, detected_lang, is_cjk_dominant)
-            {
-                dedup.push(TrackCandidate {
-                    title: it_title,
-                    artist: it_artist,
-                    album,
-                    score: 0.42,
-                    source: format!("Ollama ({ollama_model})+iTunes (unverified)"),
-                    snippet: match_basis.chars().take(120).collect(),
-                });
-            } else {
-                dedup.push(TrackCandidate {
-                    title: llm_title,
-                    artist: llm_artist,
-                    album: None,
-                    score: 0.35,
-                    source: format!("Ollama ({ollama_model}) (unverified)"),
-                    snippet: match_basis.chars().take(120).collect(),
-                });
-            }
-        }
-        dedup = deduplicate_candidates(dedup);
-    }
-
     dedup.truncate(6);
+    // Do not promote bare count-ins ("1 2 3 4") or tiny fragments to `Matched` without real lyrics.
+    if !has_substantial_lyrics(match_basis) && !opts.use_gemini {
+        for c in &mut dedup {
+            c.score = c.score.min(0.49);
+        }
+    }
     let status = match dedup.first().map(|c| c.score) {
         Some(s) if s >= 0.50 => IdStatus::Matched,
         Some(_) => IdStatus::LowConfidence,
@@ -267,13 +376,55 @@ pub fn identify_from_lyrics(
     (dedup, status)
 }
 
+/// Cross-verify top Genius candidates against LRCLIB and cap EVERY unverified candidate `<= 0.49`
+/// Minimum LRCLIB lyric similarity required to promote a Genius hit.
+/// Short snippets (<36 CJK or <48 non-CJK chars) are prone to spoken-chatter false positives,
+/// so they require stronger overlap before being accepted.
+fn min_genius_lrc_similarity(match_basis: &str) -> f32 {
+    let chars = match_basis.chars().count();
+    let is_cjk = has_cjk_or_hangul(match_basis);
+    if (is_cjk && chars < 36) || (!is_cjk && chars < 48) {
+        0.44
+    } else {
+        0.32
+    }
+}
+
+/// Verify top Genius candidates against LRCLIB and cap unverified `#9+` hits to `<= 0.49`
+/// before sorting, preventing rank `#9+` speculative Genius hits from blocking rescue.
+fn verify_and_cap_genius_candidates(genius_list: &mut Vec<TrackCandidate>, match_basis: &str) {
+    let min_sim = min_genius_lrc_similarity(match_basis);
+    for (idx, cand) in genius_list.iter_mut().enumerate() {
+        if idx >= 8 {
+            cand.score = cand.score.min(0.49);
+            continue;
+        }
+        match verify_candidate_with_lrclib(&cand.title, &cand.artist, match_basis) {
+            Ok(Some((lrc_sim, matched_artist))) if lrc_sim >= min_sim => {
+                cand.score = (0.58 + lrc_sim * 0.39).min(0.97);
+                cand.source = "Genius + LRCLIB".to_string();
+                if let Some(art) = matched_artist
+                    && !art.is_empty()
+                {
+                    cand.artist = art;
+                }
+            }
+            Ok(Some(_)) if match_basis.chars().count() >= 18 => {
+                cand.score = (cand.score * 0.55).min(0.42);
+            }
+            _ => {
+                cand.score = cand.score.min(0.49);
+            }
+        }
+    }
+    genius_list.sort_by(|a, b| b.score.total_cmp(&a.score));
+}
+
 /// Fallback: try identifying a song from the streamer's spoken intro right before singing starts.
 pub fn identify_from_spoken_intro(
     spoken_intro: &str,
     detected_lang: &str,
-    use_online: bool,
-    use_ollama: bool,
-    ollama_model: &str,
+    opts: &IdentifyOptions<'_>,
 ) -> (Vec<TrackCandidate>, IdStatus) {
     let cleaned = clean_transcript(spoken_intro);
     if cleaned.chars().count() < 4 {
@@ -281,10 +432,11 @@ pub fn identify_from_spoken_intro(
     }
     let mut candidates = Vec::new();
 
-    if use_ollama
-        && let Ok(Some((t, a))) = query_ollama_intro_guess(&cleaned, detected_lang, ollama_model)
+    if opts.use_ollama
+        && let Ok(Some((t, a))) =
+            query_ollama_intro_guess(&cleaned, detected_lang, opts.ollama_url, opts.ollama_model)
     {
-        if use_online
+        if opts.use_online
             && let Ok(Some((it_t, it_a, album))) =
                 query_itunes_normalize(&t, &a, detected_lang, false)
         {
@@ -308,7 +460,7 @@ pub fn identify_from_spoken_intro(
         }
     }
 
-    if use_online
+    if opts.use_online
         && candidates.is_empty()
         && let Ok(Some((it_t, it_a, album))) =
             query_itunes_normalize(&cleaned, "", detected_lang, false)
@@ -408,6 +560,45 @@ fn match_local_repertoire(cleaned_lyrics: &str) -> Vec<TrackCandidate> {
         .collect()
 }
 
+/// Build search queries across multiple `\n`-separated windows in round-robin order,
+/// prioritizing the middle chorus window (`lines[1]` from `45%` duration) before opening chatter (`lines[0]`).
+fn build_multi_chunk_queries(cleaned_with_lines: &str, use_word_windows: bool) -> Vec<String> {
+    let lines: Vec<&str> = cleaned_with_lines
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.chars().count() >= 5)
+        .collect();
+    if lines.len() <= 1 {
+        return build_search_queries(cleaned_with_lines, use_word_windows);
+    }
+
+    // Order chunks: first chorus window (idx 1), mid chorus window (idx 2), later ad-lib/bridge (idx 3..), then opening (idx 0)
+    let mut ordered_lists: Vec<Vec<String>> = Vec::with_capacity(lines.len());
+    if lines.len() >= 2 {
+        ordered_lists.push(build_search_queries(lines[1], use_word_windows));
+    }
+    if lines.len() >= 3 {
+        ordered_lists.push(build_search_queries(lines[2], use_word_windows));
+    }
+    for line in lines.iter().skip(3).rev() {
+        ordered_lists.push(build_search_queries(line, use_word_windows));
+    }
+    ordered_lists.push(build_search_queries(lines[0], use_word_windows));
+
+    let max_len = ordered_lists.iter().map(Vec::len).max().unwrap_or(0);
+    let mut combined = Vec::new();
+    for idx in 0..max_len {
+        for list in &ordered_lists {
+            if let Some(q) = list.get(idx)
+                && !combined.contains(q)
+            {
+                combined.push(q.clone());
+            }
+        }
+    }
+    combined
+}
+
 /// Build search queries from a live transcript:
 /// - For space-separated languages (ES/EN), extract whole-word windows across intro/middle/chorus
 ///   without cutting words in half.
@@ -467,6 +658,69 @@ fn build_search_queries(cleaned: &str, use_word_windows: bool) -> Vec<String> {
             .collect();
         queries.dedup();
         return queries;
+    }
+
+    // Split whitespace-delimited CJK clauses cleanly first (Whisper separates lyric phrases by spaces)
+    // so noisy opening words never poison middle/end chorus hooks and words are never cut in half.
+    let clauses: Vec<&str> = cleaned
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|w| w.chars().count() >= 4)
+        .collect();
+    if clauses.len() >= 2 {
+        let mut queries = Vec::new();
+        let len = clauses.len();
+        if len == 2 {
+            let pair01 = format!("{} {}", clauses[0], clauses[1]);
+            if pair01.chars().count() <= 30 {
+                queries.push(pair01);
+            }
+        } else {
+            // Skip potentially noisy clause 0 first: pair clauses 1+2 when concise
+            let pair12 = format!("{} {}", clauses[1], clauses[2]);
+            if pair12.chars().count() <= 30 {
+                queries.push(pair12);
+            } else {
+                queries.push(clauses[1].to_string());
+            }
+        }
+        // End chorus phrase (exact last clause if >=8 chars, else last two joined)
+        let last = clauses[len - 1];
+        if last.chars().count() >= 8 && last.chars().count() <= 26 {
+            queries.push(last.to_string());
+        } else if len >= 2 {
+            let tail = format!("{} {}", clauses[len - 2], last);
+            if tail.chars().count() <= 30 {
+                queries.push(tail);
+            }
+        }
+        // Center clause(s)
+        let mid_idx = len / 2;
+        if clauses[mid_idx].chars().count() >= 8 {
+            queries.push(clauses[mid_idx].to_string());
+        }
+        // Remaining intact >=8 char clauses (including opening if needed)
+        for cl in &clauses {
+            if cl.chars().count() >= 8 && cl.chars().count() <= 28 {
+                queries.push((*cl).to_string());
+            }
+        }
+        if len >= 2 {
+            let head = format!("{} {}", clauses[0], clauses[1]);
+            if head.chars().count() <= 28 {
+                queries.push(head);
+            }
+        }
+        queries.retain(|q| q.chars().count() >= 5);
+        let mut deduped = Vec::new();
+        for q in queries {
+            if !deduped.contains(&q) {
+                deduped.push(q);
+            }
+        }
+        if !deduped.is_empty() {
+            return deduped;
+        }
     }
 
     let chars: Vec<char> = cleaned.chars().collect();
@@ -666,7 +920,10 @@ fn query_lrclib(query: &str, full_transcript: &str) -> Result<Vec<TrackCandidate
         if lyrics_raw.trim().is_empty() {
             continue;
         }
-        let score = lyric_similarity(full_transcript, &lyrics_raw);
+        let mut score = lyric_similarity(full_transcript, &lyrics_raw);
+        if is_cover_or_karaoke_track(&title) {
+            score *= 0.88;
+        }
         if score >= 0.25 {
             out.push(TrackCandidate {
                 title,
@@ -739,7 +996,10 @@ fn query_genius_lyrics(query: &str) -> Result<Vec<TrackCandidate>, String> {
                 .to_string();
 
             let base_score = if sec_type == "lyric" { 0.68 } else { 0.56 };
-            let score = (base_score - rank as f32 * 0.08).max(0.35);
+            let mut score = (base_score - rank as f32 * 0.08).max(0.35);
+            if is_cover_or_karaoke_track(&title) {
+                score *= 0.88;
+            }
 
             out.push(TrackCandidate {
                 title,
@@ -772,6 +1032,12 @@ fn is_editorial_genius_entry(title: &str, artist: &str) -> bool {
     for marker in [
         "[インタビュー]",
         "[interview]",
+        "[music decipher]",
+        "music decipher",
+        "全曲読み解き",
+        "translator’s note",
+        "translator's note",
+        "翻訳者の手紙",
         "interview",
         "tracklist",
         "credits",
@@ -869,7 +1135,13 @@ fn is_cover_or_karaoke_track(text: &str) -> bool {
         "piano ver",
         "(cover)",
         "[cover]",
+        "cover)",
+        "cover]",
         "cover by",
+        "歌ってみた",
+        "remix)",
+        "remix]",
+        " remix",
         "tribute",
     ] {
         if lower.contains(marker) {
@@ -893,54 +1165,295 @@ fn strip_genius_annotations(title: &str) -> String {
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn query_ollama_song_guess(
-    lyrics: &str,
-    lang: &str,
-    model: &str,
-) -> Result<Option<(String, String)>, String> {
-    let prompt = format!(
-        "These lyrics were transcribed from a live singing stream (language: {lang}, so there may be small phonetic errors). Identify the song title and artist. Reply strictly as JSON: {{\"title\":\"...\",\"artist\":\"...\"}}\n\nLyrics:\n{lyrics}"
-    );
-    run_ollama_json(&prompt, model)
+/// Normalize an HTTP base URL (defaults to `default_url` if empty, trims trailing slashes).
+pub fn normalize_base_url(raw: &str, default_url: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        default_url.to_string()
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
 }
 
-fn query_ollama_intro_guess(
-    spoken: &str,
-    lang: &str,
-    model: &str,
-) -> Result<Option<(String, String)>, String> {
-    let prompt = format!(
-        "A streamer spoke right before starting a song (language: {lang}). Extract the song title and artist if she announced it; otherwise reply empty strings. Strictly JSON: {{\"title\":\"...\",\"artist\":\"...\"}}\n\nSpeech:\n{spoken}"
-    );
-    run_ollama_json(&prompt, model)
-}
-
-fn run_ollama_json(prompt: &str, model: &str) -> Result<Option<(String, String)>, String> {
-    let payload = serde_json::json!({
-        "model": model,
-        "prompt": prompt,
-        "stream": false,
-        "format": "json"
-    });
-
-    let body = http_agent(30)
-        .post("http://127.0.0.1:11434/api/generate")
-        .send_json(&payload)
-        .map_err(|e| format!("Ollama unreachable: {e}"))?
+/// Fetch available model names from an Ollama server (`/api/tags`), accepting IP, host:port, or URL.
+pub fn fetch_ollama_models(base_url: &str) -> Result<(String, Vec<String>), String> {
+    let base = normalize_base_url(base_url, "http://127.0.0.1:11434");
+    let url = format!("{base}/api/tags");
+    let body = http_agent(6)
+        .get(&url)
+        .call()
+        .map_err(|e| format!("Ollama unreachable at {base}: {e}"))?
         .body_mut()
         .read_to_string()
         .map_err(|e| format!("Ollama read error: {e}"))?;
 
     let root: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("Ollama JSON error: {e}"))?;
-    let resp_text = root["response"].as_str().unwrap_or("");
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(resp_text)
-        && let (Some(t), Some(a)) = (parsed["title"].as_str(), parsed["artist"].as_str())
-        && !t.trim().is_empty()
-    {
-        return Ok(Some((t.trim().to_string(), a.trim().to_string())));
+    let mut models: Vec<String> = root["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["name"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .map(String::from)
+        .collect();
+    models.sort();
+    // Put recommended `qwen3.5:9b` at the top if present on the server
+    if let Some(pos) = models.iter().position(|m| m == "qwen3.5:9b") {
+        let rec = models.remove(pos);
+        models.insert(0, rec);
     }
-    Ok(None)
+    Ok((base, models))
+}
+
+/// Test connectivity to an Ollama instance (`/api/tags`) and check whether `model` is available.
+pub fn test_ollama_connection(base_url: &str, model: &str) -> Result<String, String> {
+    let (base, models) = fetch_ollama_models(base_url)?;
+    let want = model.trim();
+    if models.is_empty() {
+        return Ok(format!("Connected to {base} (0 models listed)."));
+    }
+    let has_model = !want.is_empty() && models.iter().any(|m| m == want || m.starts_with(want));
+    if has_model {
+        Ok(format!("OK ({base}): {want} ready ({} models)", models.len()))
+    } else {
+        Ok(format!(
+            "Connected ({base}, {} models), '{}' not found on server.",
+            models.len(),
+            want
+        ))
+    }
+}
+
+/// Test connectivity and JSON output on a SearXNG instance (`?format=json`).
+pub fn test_searxng_connection(base_url: &str) -> Result<String, String> {
+    let base = normalize_base_url(base_url, "");
+    if base.is_empty() {
+        return Err("Missing SearXNG URL".to_string());
+    }
+    let hits = query_searxng_json(&base, "yoasobi idol")?;
+    Ok(format!("OK ({base}): {} JSON results", hits.len()))
+}
+
+fn query_ollama_song_guess(
+    lyrics: &str,
+    lang: &str,
+    ollama_url: &str,
+    model: &str,
+    web_hits: &[WebSearchHit],
+) -> Result<Option<(String, String)>, String> {
+    let web_ctx = if web_hits.is_empty() {
+        String::new()
+    } else {
+        let lines: Vec<String> = web_hits
+            .iter()
+            .take(5)
+            .enumerate()
+            .map(|(i, h)| {
+                let snip: String = h.snippet.chars().take(180).collect();
+                format!("{}. [{}] {} ({}) — {}", i + 1, h.engine, h.title, h.url, snip)
+            })
+            .collect();
+        format!("\n\nWeb search results:\n{}", lines.join("\n"))
+    };
+
+    let prompt = format!(
+        "These lyrics were transcribed from a live singing or cover stream (detected language: {lang}, small phonetic errors or Spanish/English cover lyrics may appear). Identify the canonical original song title and artist using the lyrics and web search evidence. If unsure or no match fits, reply empty strings. Reply strictly as JSON: {{\"title\":\"...\",\"artist\":\"...\"}}\n\nLyrics:\n{lyrics}{web_ctx}"
+    );
+    run_ollama_json(&prompt, ollama_url, model)
+}
+
+fn query_ollama_intro_guess(
+    spoken: &str,
+    lang: &str,
+    ollama_url: &str,
+    model: &str,
+) -> Result<Option<(String, String)>, String> {
+    let prompt = format!(
+        "A streamer spoke right before starting a song (language: {lang}). Extract the song title and artist if she announced it; otherwise reply empty strings. Strictly JSON: {{\"title\":\"...\",\"artist\":\"...\"}}\n\nSpeech:\n{spoken}"
+    );
+    run_ollama_json(&prompt, ollama_url, model)
+}
+
+fn run_ollama_json(
+    prompt: &str,
+    ollama_url: &str,
+    model: &str,
+) -> Result<Option<(String, String)>, String> {
+    let base = normalize_base_url(ollama_url, "http://127.0.0.1:11434");
+    let endpoint = format!("{base}/api/generate");
+    // Disable thinking tokens by default so reasoning models (e.g. qwen3.5) respond in <1s
+    // instead of spending >45s in internal monologues; fall back cleanly if an older server rejects `think`.
+    let payload_no_think = serde_json::json!({
+        "model": model,
+        "prompt": prompt,
+        "stream": false,
+        "think": false,
+        "format": "json"
+    });
+    let payload_compat = serde_json::json!({
+        "model": model,
+        "prompt": prompt,
+        "stream": false,
+        "format": "json"
+    });
+
+    let mut response = match http_agent(60).post(&endpoint).send_json(&payload_no_think) {
+        Ok(resp) => resp,
+        Err(_) => http_agent(60)
+            .post(&endpoint)
+            .send_json(&payload_compat)
+            .map_err(|e| format!("Ollama unreachable ({base}): {e}"))?,
+    };
+
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Ollama read error: {e}"))?;
+
+    let root: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Ollama JSON error: {e}"))?;
+    let resp_text = root["response"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| root["thinking"].as_str())
+        .unwrap_or("");
+    Ok(parse_llm_title_artist_json(resp_text))
+}
+
+#[derive(Debug, Clone)]
+struct GeminiGuess {
+    title: String,
+    artist: String,
+    grounded: bool,
+    grounding_hits: Vec<WebSearchHit>,
+}
+
+fn query_gemini_song_guess(
+    lyrics: &str,
+    lang: &str,
+    model: &str,
+    audio_wav_bytes: Option<&[u8]>,
+) -> Result<Option<GeminiGuess>, String> {
+    let Some(api_key) = get_secret(SecretKind::GeminiApiKey) else {
+        return Ok(None);
+    };
+    let clean_model = if model.trim().is_empty() {
+        "gemini-2.5-flash"
+    } else {
+        model.trim()
+    };
+    let endpoint = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent?key={}",
+        url_encode(&api_key)
+    );
+
+    let prompt = format!(
+        "Identify the exact song sung in this live stream clip (detected language hint: {lang}). Use Google Search grounding to verify the exact title and original artist (even for Spanish covers of anime/Vocaloid/J-Pop/K-Pop songs). Reply strictly as JSON: {{\"title\":\"...\",\"artist\":\"...\"}}. If you cannot identify it confidently, return empty strings.\n\nTranscribed lyrics:\n{lyrics}"
+    );
+    let mut parts = vec![serde_json::json!({ "text": prompt })];
+    if let Some(wav) = audio_wav_bytes
+        && !wav.is_empty()
+    {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(wav);
+        parts.push(serde_json::json!({
+            "inline_data": {
+                "mime_type": "audio/wav",
+                "data": b64
+            }
+        }));
+    }
+
+    let payload = serde_json::json!({
+        "contents": [{ "parts": parts }],
+        "tools": [{ "google_search": {} }],
+        "generationConfig": { "temperature": 0.1 }
+    });
+
+    let body = http_agent(45)
+        .post(&endpoint)
+        .send_json(&payload)
+        .map_err(|e| format!("Gemini request failed: {e}"))?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Gemini read failed: {e}"))?;
+
+    let root: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Gemini JSON error: {e}"))?;
+
+    let cand0 = &root["candidates"][0];
+    let text = cand0["content"]["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let Some((title, artist)) = parse_llm_title_artist_json(&text) else {
+        return Ok(None);
+    };
+
+    let grounding_hits: Vec<WebSearchHit> = cand0["groundingMetadata"]["groundingChunks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|ch| {
+            let web = &ch["web"];
+            let url = web["uri"].as_str()?.trim().to_string();
+            let hit_title = web["title"].as_str().unwrap_or("").trim().to_string();
+            if url.is_empty() {
+                return None;
+            }
+            Some(WebSearchHit {
+                title: hit_title,
+                url,
+                snippet: String::new(),
+                engine: "google_search".to_string(),
+            })
+        })
+        .collect();
+
+    Ok(Some(GeminiGuess {
+        title,
+        artist,
+        grounded: !grounding_hits.is_empty(),
+        grounding_hits,
+    }))
+}
+
+fn parse_llm_title_artist_json(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(pair) = extract_title_artist_fields(&parsed)
+    {
+        return Some(pair);
+    }
+
+    // Recover `{...}` block when model wraps JSON inside markdown fences or preamble.
+    let mut start_opt = trimmed.find('{');
+    while let Some(start) = start_opt {
+        if let Some(rel_end) = trimmed[start..].rfind('}') {
+            let slice = &trimmed[start..=start + rel_end];
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(slice)
+                && let Some(pair) = extract_title_artist_fields(&parsed)
+            {
+                return Some(pair);
+            }
+        }
+        start_opt = trimmed[start + 1..].find('{').map(|o| start + 1 + o);
+    }
+    None
+}
+
+fn extract_title_artist_fields(parsed: &serde_json::Value) -> Option<(String, String)> {
+    let title = parsed["title"].as_str()?.trim();
+    if title.is_empty() || title.eq_ignore_ascii_case("unknown") || title.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let artist = parsed["artist"].as_str().unwrap_or("").trim();
+    Some((title.to_string(), artist.to_string()))
 }
 
 /// Detect whether a title/artist string has CJK/Hangul text without already containing
@@ -1017,7 +1530,17 @@ fn extract_latin_parens_pair(s: &str) -> Option<(String, String)> {
         .collect::<Vec<_>>()
         .join(" ");
     let inside_ascii = inside.chars().filter(|c| c.is_ascii_alphabetic()).count();
-    if inside_ascii >= 3 && !has_cjk_or_hangul(inside) && has_cjk_or_hangul(&outside) {
+    let inside_low = inside.to_lowercase();
+    let is_qualifier = inside_low.starts_with("feat")
+        || inside_low.starts_with("ft.")
+        || inside_low.starts_with("with ")
+        || inside_low.contains("cover")
+        || inside_low.contains("remix")
+        || inside_low.contains("acoustic")
+        || inside_low.contains("live")
+        || inside_low.ends_with("ver.")
+        || inside_low.ends_with("version");
+    if !is_qualifier && inside_ascii >= 3 && !has_cjk_or_hangul(inside) && has_cjk_or_hangul(&outside) {
         Some((inside.to_string(), outside))
     } else {
         None
@@ -1126,79 +1649,984 @@ fn query_genius_english_meta(title: &str, artist: &str) -> Option<(Option<String
     None
 }
 
-/// Level 2 web rescue for underground/Vocaloid/Utaite Japanese songs:
-/// 1) Query Yahoo Japan with transcribed lyric phrases + `歌詞`
-/// 2) Extract clean song titles from result headings
-/// 3) Verify lyrics & metadata via VocaDB, UtaiteDB, and LRCLIB
-fn search_japanese_web_fallback(match_basis: &str) -> Vec<TrackCandidate> {
-    let hooks = build_search_queries(match_basis, false);
-    let mut seen_titles: Vec<String> = Vec::new();
+#[derive(Debug, Clone)]
+struct WebSearchHit {
+    title: String,
+    url: String,
+    snippet: String,
+    engine: String,
+}
+
+fn build_web_lyric_query(match_basis: &str, detected_lang: &str, is_cjk: bool) -> String {
+    let hook: String = if is_cjk {
+        match_basis.chars().take(26).collect()
+    } else {
+        match_basis.split_whitespace().take(9).collect::<Vec<_>>().join(" ")
+    };
+    let lang_l = detected_lang.to_lowercase();
+    if lang_l == "ko" {
+        format!("{hook} 가사")
+    } else if is_cjk || lang_l == "ja" {
+        format!("{hook} 歌詞")
+    } else if lang_l == "es" {
+        format!("{hook} letra")
+    } else {
+        format!("{hook} lyrics")
+    }
+}
+
+fn looks_like_song_announcement(line: &str) -> bool {
+    let low = line.to_lowercase();
+    [
+        "歌います",
+        "歌おう",
+        "を歌う",
+        "歌って",
+        "曲は",
+        "これ歌",
+        "voy a cantar",
+        "next song",
+        "sing ",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
+/// Verify if a spoken announcement line literally named one of our top Web/Ollama candidates
+/// (e.g. `"これを歌いますわ 君とぬいぐるみ"` -> `君とぬいぐるみ - コレサワ`), confirmed by online catalog/lyrics.
+fn check_spoken_announcement_against_candidates(
+    spoken_line: &str,
+    existing_cands: &[TrackCandidate],
+    web_hits: &[WebSearchHit],
+    detected_lang: &str,
+    is_cjk_dominant: bool,
+    opts: &IdentifyOptions<'_>,
+) -> Vec<TrackCandidate> {
     let mut out = Vec::new();
+    let spoken_norm = normalize_for_match(spoken_line);
+    if spoken_norm.chars().count() < 6 {
+        return out;
+    }
 
-    for hook in hooks.iter().take(3) {
-        let Ok(found) = query_yahoo_jp_titles(hook) else {
+    let mut pairs: Vec<(String, String, Option<&WebSearchHit>)> = existing_cands
+        .iter()
+        .map(|c| (strip_all_parens(&c.title), strip_all_parens(&c.artist), None))
+        .collect();
+    for h in web_hits {
+        if let Some((t, a)) = clean_web_result_to_song(&h.title) {
+            pairs.push((strip_all_parens(&t), strip_all_parens(&a), Some(h)));
+        }
+    }
+    if opts.use_ollama
+        && let Ok(Some((t, a))) =
+            query_ollama_intro_guess(spoken_line, detected_lang, opts.ollama_url, opts.ollama_model)
+    {
+        pairs.push((strip_all_parens(&t), strip_all_parens(&a), None));
+    }
+
+    for (title, artist, hit_opt) in pairs {
+        let t_norm = normalize_for_match(&title);
+        if t_norm.chars().count() < 4 || !spoken_norm.contains(&t_norm) {
             continue;
+        }
+        // Require corroboration from web hit or iTunes/LRCLIB before promoting announcement,
+        // and use iTunes normalization to populate missing artist/album metadata.
+        let itunes_match = if opts.use_online {
+            query_itunes_normalize(&title, &artist, detected_lang, is_cjk_dominant)
+                .ok()
+                .flatten()
+        } else {
+            None
         };
-        let mut found_verified = false;
-        for (title, hint_artist) in found.into_iter().take(5) {
-            if seen_titles.iter().any(|t| t.eq_ignore_ascii_case(&title)) {
-                continue;
-            }
-            seen_titles.push(title.clone());
-
-            for (host, label) in [
-                ("https://vocadb.net", "VocaDB"),
-                ("https://utaitedb.net", "UtaiteDB"),
-            ] {
-                if let Ok(hits) = query_vocadb_candidates(host, label, &title, match_basis) {
-                    for h in hits {
-                        if h.score >= 0.50 {
-                            found_verified = true;
-                        }
-                        out.push(h);
-                    }
-                }
-                if found_verified {
-                    break;
-                }
-            }
-
-            if !found_verified
-                && let Ok(mut lrc_hits) = query_lrclib(&title, match_basis)
+        if hit_opt.is_some() || itunes_match.is_some() {
+            let (final_title, final_artist, album) = if let Some((it_t, it_a, it_alb)) = itunes_match
             {
-                for h in &mut lrc_hits {
-                    if h.score >= 0.50 {
-                        found_verified = true;
-                    }
-                    h.source = "Yahoo JP + LRCLIB".to_string();
+                let norm_it = normalize_for_match(&it_t);
+                let title_matches = !norm_it.is_empty()
+                    && (norm_it == t_norm
+                        || norm_it.contains(&t_norm)
+                        || t_norm.contains(&norm_it)
+                        || spoken_norm.contains(&norm_it));
+                if !title_matches {
+                    continue;
                 }
-                out.extend(lrc_hits);
-            }
-
-            if !found_verified && out.is_empty() && !title.trim().is_empty() {
-                out.push(TrackCandidate {
-                    title,
-                    artist: hint_artist,
-                    album: None,
-                    score: 0.44,
-                    source: "Yahoo JP (Web)".to_string(),
-                    snippet: match_basis.chars().take(120).collect(),
-                });
-            }
-            if found_verified {
-                return out;
-            }
+                (it_t, if it_a.is_empty() { artist } else { it_a }, it_alb)
+            } else if has_cjk_or_hangul(&artist) && artist.chars().count() > 24 {
+                // Reject noisy sentence fragments mistakenly split as an artist name
+                continue;
+            } else {
+                (title, artist, None)
+            };
+            out.push(TrackCandidate {
+                title: final_title,
+                artist: final_artist,
+                album,
+                score: 0.68,
+                source: "Intro+Announcement+Verified".to_string(),
+                snippet: spoken_line.chars().take(120).collect(),
+            });
+            break;
         }
     }
     out
 }
 
-fn query_yahoo_jp_titles(lyric_hook: &str) -> Result<Vec<(String, String)>, String> {
+/// Level 2 web rescue across JA / KO / ES / EN (including covers):
+/// queries active search backend (Builtin Yahoo JP + YouTube, or SearXNG / Brave / Serper)
+/// and verifies extracted song titles via VocaDB / UtaiteDB / LRCLIB / fetched lyric pages.
+fn search_web_rescue(
+    match_basis: &str,
+    detected_lang: &str,
+    is_cjk_dominant: bool,
+    provider: WebSearchProvider,
+    searxng_url: &str,
+) -> (Vec<TrackCandidate>, Vec<WebSearchHit>) {
+    let hooks =
+        build_multi_chunk_queries(match_basis, !is_cjk_dominant && !has_cjk_or_hangul(match_basis));
+    let mut seen_titles: Vec<String> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut raw_hits: Vec<WebSearchHit> = Vec::new();
+    let mut out = Vec::new();
+
+    let mut search_queries: Vec<String> = hooks
+        .iter()
+        .take(8)
+        .map(|h| build_web_lyric_query(h, detected_lang, is_cjk_dominant))
+        .collect();
+    // If lyric-suffixed queries don't match, try up to 8 clean raw exact phrases without "歌詞"
+    // so blog/cover/YouTube hits (e.g. `稲葉浩志「マイミライ」`) are still discovered.
+    if is_cjk_dominant {
+        for raw_hook in hooks.iter().filter(|h| h.chars().count() >= 9).take(8) {
+            if !search_queries.contains(raw_hook) {
+                search_queries.push(raw_hook.clone());
+            }
+        }
+    }
+
+    for q in search_queries {
+        let hits = search_web_snippets(&q, provider, searxng_url, is_cjk_dominant);
+        if hits.is_empty() {
+            continue;
+        }
+        for h in &hits {
+            if !raw_hits.iter().any(|x| x.url == h.url) && raw_hits.len() < 10 {
+                raw_hits.push(h.clone());
+            }
+        }
+
+        for h in hits.iter().take(10) {
+            let (title, hint_artist) = clean_web_result_to_song(&h.title)
+                .unwrap_or_else(|| (h.title.trim().to_string(), String::new()));
+            if title.is_empty() {
+                continue;
+            }
+            let dedup_key = format!("{}|{}", title.to_lowercase(), h.url);
+            if !seen_urls.insert(dedup_key) {
+                continue;
+            }
+            let title_seen = seen_titles.iter().any(|t| t.eq_ignore_ascii_case(&title));
+            if !title_seen {
+                seen_titles.push(title.clone());
+            }
+
+            let verified = verify_candidate_across_sources(
+                &title,
+                &hint_artist,
+                match_basis,
+                is_cjk_dominant,
+                Some(h),
+                provider_source_label(provider),
+            );
+            let has_match = verified.iter().any(|c| c.score >= 0.55);
+            out.extend(verified);
+
+            if !has_match && !title_seen && out.len() < 4 && clean_web_result_to_song(&h.title).is_some() {
+                out.push(TrackCandidate {
+                    title,
+                    artist: hint_artist,
+                    album: None,
+                    score: 0.44,
+                    source: format!("{} (Web)", provider_source_label(provider)),
+                    snippet: if h.snippet.is_empty() {
+                        match_basis.chars().take(120).collect()
+                    } else {
+                        h.snippet.chars().take(120).collect()
+                    },
+                });
+            }
+            if has_match {
+                return (out, raw_hits);
+            }
+        }
+    }
+    (out, raw_hits)
+}
+
+fn provider_source_label(provider: WebSearchProvider) -> &'static str {
+    match provider {
+        WebSearchProvider::Builtin => "Yahoo JP + YouTube",
+        WebSearchProvider::Searxng => "SearXNG",
+        WebSearchProvider::Brave => "Brave",
+        WebSearchProvider::Serper => "Serper",
+    }
+}
+
+fn search_web_snippets(
+    query: &str,
+    provider: WebSearchProvider,
+    searxng_url: &str,
+    prefer_yahoo_jp: bool,
+) -> Vec<WebSearchHit> {
+    match provider {
+        WebSearchProvider::Searxng if !searxng_url.trim().is_empty() => {
+            if let Ok(hits) = query_searxng_json(searxng_url, query)
+                && !hits.is_empty()
+            {
+                return hits;
+            }
+        }
+        WebSearchProvider::Brave => {
+            if let Some(key) = get_secret(SecretKind::BraveApiKey)
+                && let Ok(hits) = query_brave_json(&key, query)
+                && !hits.is_empty()
+            {
+                return hits;
+            }
+        }
+        WebSearchProvider::Serper => {
+            if let Some(key) = get_secret(SecretKind::SerperApiKey)
+                && let Ok(hits) = query_serper_json(&key, query)
+                && !hits.is_empty()
+            {
+                return hits;
+            }
+        }
+        _ => {}
+    }
+
+    // Built-in fallback (and automatic fallback if SearXNG/API fails or key absent)
+    let mut combined = Vec::new();
+    if prefer_yahoo_jp && let Ok(mut yhits) = query_yahoo_jp_hits(query) {
+        combined.append(&mut yhits);
+    }
+    if let Ok(mut ythits) = query_youtube_search_hits(query) {
+        combined.append(&mut ythits);
+    }
+    if !prefer_yahoo_jp
+        && combined.len() < 3
+        && let Ok(mut yhits) = query_yahoo_jp_hits(query)
+    {
+        combined.append(&mut yhits);
+    }
+    combined
+}
+
+/// Objectively verify an LLM (Ollama / Gemini) `(title, artist)` proposal against real lyrics
+/// from LRCLIB, VocaDB/UtaiteDB, and matching lyric webpages (`>= 0.30` required for `Matched`).
+fn verify_llm_proposal(
+    title: &str,
+    artist: &str,
+    match_basis: &str,
+    detected_lang: &str,
+    is_cjk_dominant: bool,
+    use_online: bool,
+    provider: WebSearchProvider,
+    searxng_url: &str,
+    source_tag: &str,
+    web_hits: &[WebSearchHit],
+    allow_grounded_audio_match: bool,
+) -> Vec<TrackCandidate> {
+    let mut out = Vec::new();
+    let t_low = strip_all_parens(title).to_lowercase();
+    let mut candidate_hits: Vec<WebSearchHit> = web_hits
+        .iter()
+        .filter(|h| !t_low.is_empty() && h.title.to_lowercase().contains(&t_low))
+        .cloned()
+        .collect();
+    if candidate_hits.is_empty()
+        && let Some(first) = web_hits.first()
+    {
+        candidate_hits.push(first.clone());
+    }
+
+    if use_online {
+        out = verify_candidate_across_sources(
+            title,
+            artist,
+            match_basis,
+            is_cjk_dominant,
+            candidate_hits.first(),
+            source_tag,
+        );
+
+        // If LRCLIB/VocaDB didn't have the song (common for indie/J-Pop/TuneCore),
+        // actively search `{title} {artist} 歌詞/lyrics` to fetch & verify its official lyrics page!
+        if !out.iter().any(|c| c.score >= 0.50) {
+            let suffix = if is_cjk_dominant || detected_lang.eq_ignore_ascii_case("ja") {
+                "歌詞"
+            } else if detected_lang.eq_ignore_ascii_case("es") {
+                "letra"
+            } else {
+                "lyrics"
+            };
+            let lookup_q = format!(
+                "{} {} {suffix}",
+                strip_all_parens(title),
+                strip_all_parens(artist)
+            );
+            let targeted_hits =
+                search_web_snippets(lookup_q.trim(), provider, searxng_url, is_cjk_dominant);
+            for th in targeted_hits.iter().filter(|h| is_lyric_or_music_url(&h.url)).take(2) {
+                let mut verified = verify_candidate_across_sources(
+                    title,
+                    artist,
+                    match_basis,
+                    is_cjk_dominant,
+                    Some(th),
+                    source_tag,
+                );
+                let ok = verified.iter().any(|c| c.score >= 0.50);
+                out.append(&mut verified);
+                if ok {
+                    break;
+                }
+            }
+        }
+    }
+
+    let has_verified_match = out.iter().any(|c| c.score >= 0.50);
+    if !has_verified_match {
+        // Only promote without full text verification when audio+Search grounding ran for short/silent clips.
+        let unverified_score = if allow_grounded_audio_match { 0.72 } else { 0.42 };
+        let status_note = if allow_grounded_audio_match {
+            "Audio + Google Search"
+        } else {
+            "unverified"
+        };
+        if use_online
+            && let Ok(Some((it_title, it_artist, album))) =
+                query_itunes_normalize(title, artist, detected_lang, is_cjk_dominant)
+        {
+            out.push(TrackCandidate {
+                title: it_title,
+                artist: it_artist,
+                album,
+                score: unverified_score,
+                source: format!("{source_tag}+iTunes ({status_note})"),
+                snippet: match_basis.chars().take(120).collect(),
+            });
+        } else {
+            out.push(TrackCandidate {
+                title: title.to_string(),
+                artist: artist.to_string(),
+                album: None,
+                score: if allow_grounded_audio_match { 0.68 } else { 0.35 },
+                source: format!("{source_tag} ({status_note})"),
+                snippet: match_basis.chars().take(120).collect(),
+            });
+        }
+    }
+    out
+}
+
+fn verify_candidate_across_sources(
+    title: &str,
+    artist: &str,
+    match_basis: &str,
+    is_cjk_dominant: bool,
+    web_hit: Option<&WebSearchHit>,
+    source_tag: &str,
+) -> Vec<TrackCandidate> {
+    let mut out = Vec::new();
+    let q = if artist.trim().is_empty() {
+        strip_all_parens(title)
+    } else {
+        format!("{} {}", strip_all_parens(title), strip_all_parens(artist))
+    };
+
+    if let Ok(mut lrc_hits) = query_lrclib(&q, match_basis) {
+        for h in &mut lrc_hits {
+            h.source = format!("{source_tag}+LRCLIB");
+            h.score = (h.score + 0.14).min(0.95);
+        }
+        out.extend(lrc_hits);
+    }
+
+    // If `title + artist` missed (e.g. YouTube cover artist or mismatched metadata), also try
+    // title-only on LRCLIB when the title is distinctive enough and require stronger raw match (`>= 0.38`).
+    let clean_t = strip_all_parens(title);
+    let t_chars = clean_t.chars().count();
+    let distinctive_title = (has_cjk_or_hangul(&clean_t) && t_chars >= 3) || t_chars >= 5;
+    if !out.iter().any(|c| c.score >= 0.58) && !artist.trim().is_empty() && distinctive_title {
+        if let Ok(lrc_hits) = query_lrclib(&clean_t, match_basis) {
+            for mut h in lrc_hits {
+                if h.score >= 0.38 {
+                    h.source = format!("{source_tag}+LRCLIB");
+                    h.score = (h.score + 0.14).min(0.95);
+                    out.push(h);
+                }
+            }
+        }
+    }
+
+    if !out.iter().any(|c| c.score >= 0.58) && (is_cjk_dominant || has_cjk_or_hangul(title)) {
+        for (host, label) in [
+            ("https://vocadb.net", "VocaDB"),
+            ("https://utaitedb.net", "UtaiteDB"),
+        ] {
+            if let Ok(hits) = query_vocadb_candidates(host, label, title, match_basis) {
+                for mut h in hits {
+                    if h.score >= 0.50 {
+                        h.source = format!("{source_tag}+{label}");
+                    }
+                    out.push(h);
+                }
+                if out.iter().any(|c| c.score >= 0.58) {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Check snippet or fetched webpage from lyrics domains when LRCLIB/VocaDB missed or stayed borderline (< 0.58)
+    if !out.iter().any(|c| c.score >= 0.58)
+        && let Some(hit) = web_hit
+    {
+        let mut best_sim = if !hit.snippet.trim().is_empty() {
+            lyric_similarity(match_basis, &hit.snippet)
+        } else {
+            0.0
+        };
+        if best_sim < 0.30
+            && is_lyric_or_music_url(&hit.url)
+            && let Ok(page_text) = fetch_url_text_for_lyric_check(&hit.url)
+        {
+            best_sim = best_sim.max(lyric_similarity(match_basis, &page_text));
+        }
+        if best_sim >= 0.30 {
+            out.push(TrackCandidate {
+                title: title.to_string(),
+                artist: artist.to_string(),
+                album: None,
+                score: (0.58 + best_sim * 0.36).min(0.92),
+                source: format!("{source_tag}+WebLyrics"),
+                snippet: if !hit.snippet.is_empty() {
+                    hit.snippet.chars().take(120).collect()
+                } else {
+                    match_basis.chars().take(120).collect()
+                },
+            });
+        }
+    }
+
+    out
+}
+
+fn is_lyric_or_music_url(url: &str) -> bool {
+    let low = url.to_lowercase();
+    [
+        "uta-net.com",
+        "utaten.com",
+        "kashinavi.com",
+        "j-lyric.net",
+        "utamap.com",
+        "kkbox.com",
+        "joysound.com",
+        "genius.com",
+        "letras.com",
+        "musixmatch.com",
+        "lyrics.com",
+        "azlyrics.com",
+        "vocaloidlyrics",
+        "atwiki.jp",
+        "lyricstranslate.com",
+        "tunecore.co.jp",
+        "youtube.com",
+        "youtu.be",
+    ]
+    .iter()
+    .any(|dom| low.contains(dom))
+}
+
+fn fetch_url_text_for_lyric_check(url: &str) -> Result<String, String> {
+    let html = http_agent(8)
+        .get(url)
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/128.0 Safari/537.36",
+        )
+        .header("Accept-Language", "ja,en;q=0.9,es;q=0.8")
+        .call()
+        .map_err(|e| format!("Fetch failed: {e}"))?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Read failed: {e}"))?;
+
+    Ok(extract_lyric_text_from_html(&html))
+}
+
+/// Extract clean line-by-line lyric text from HTML pages (preserving line breaks for
+/// `lyric_similarity` and removing `<script>`, `<style>`, and UtaTen `<rt>` furigana tags).
+fn extract_lyric_text_from_html(html: &str) -> String {
+    let capped = if html.len() > 524_288 {
+        let mut end = 524_288;
+        while !html.is_char_boundary(end) && end > 0 {
+            end -= 1;
+        }
+        &html[..end]
+    } else {
+        html
+    };
+
+    // Focus on known lyric containers first when available (Uta-Net, UtaTen, J-Lyric)
+    let slice = extract_first_container(capped, &[
+        "id=\"kashi_area\"",
+        "class=\"hiragana\"",
+        "id=\"Lyric\"",
+        "data-lyrics-container=\"true\"",
+    ])
+    .unwrap_or_else(|| {
+        capped
+            .find("<body")
+            .map(|i| &capped[i..])
+            .unwrap_or(capped)
+    });
+
+    // Strip ignored blocks (<script>, <style>, <rt>, <span class="rt"...>) case-insensitively
+    let mut cleaned = strip_html_blocks(slice);
+    // Preserve verse boundaries before stripping tags
+    for br in ["<br>", "<br/>", "<br />", "</p>", "</div>", "</li>", "</tr>"] {
+        cleaned = cleaned.replace(br, "\n");
+    }
+    cleaned = cleaned.replace("<BR>", "\n").replace("<BR/>", "\n");
+
+    let mut out = String::new();
+    for line in cleaned.lines() {
+        let txt = strip_html_and_entities(line);
+        if !txt.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&txt);
+        }
+    }
+    out
+}
+
+fn extract_first_container<'a>(html: &'a str, markers: &[&str]) -> Option<&'a str> {
+    for marker in markers {
+        if let Some(m_idx) = html.find(marker)
+            && let Some(gt_rel) = html[m_idx..].find('>')
+        {
+            let content_start = m_idx + gt_rel + 1;
+            let rest = &html[content_start..];
+            // Find matching closing </div> depth cleanly for nested tags (like UtaTen <span class="ruby"> inside div)
+            if let Some(end_idx) = find_closing_div_end(rest) {
+                return Some(&rest[..end_idx]);
+            }
+            return Some(&rest[..rest.len().min(65_536)]);
+        }
+    }
+    None
+}
+
+fn find_closing_div_end(fragment: &str) -> Option<usize> {
+    let mut depth = 1_i32;
+    let mut pos = 0_usize;
+    let bytes = fragment.as_bytes();
+    while pos < bytes.len() {
+        if let Some(rel) = fragment[pos..].find('<') {
+            let tag_start = pos + rel;
+            let tail = &fragment[tag_start..];
+            if tail.starts_with("<div") && tail.as_bytes().get(4).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>') {
+                depth += 1;
+            } else if tail.starts_with("</div") {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(tag_start);
+                }
+            }
+            pos = tag_start + 1;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn strip_html_blocks(input: &str) -> String {
+    let lower = input.to_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0_usize;
+
+    while pos < input.len() {
+        let next_skip = [
+            ("<script", "</script>"),
+            ("<style", "</style>"),
+            ("<rt", "</rt>"),
+            ("<span class=\"rt", "</span>"),
+            ("<span class='rt", "</span>"),
+        ]
+        .iter()
+        .filter_map(|(open, close)| lower[pos..].find(open).map(|rel| (pos + rel, *close)))
+        .min_by_key(|(idx, _)| *idx);
+
+        let Some((skip_start, close_tag)) = next_skip else {
+            out.push_str(&input[pos..]);
+            break;
+        };
+
+        out.push_str(&input[pos..skip_start]);
+        if let Some(close_rel) = lower[skip_start..].find(close_tag) {
+            pos = skip_start + close_rel + close_tag.len();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+struct SearxngPacer {
+    last_call: Option<std::time::Instant>,
+    default_cooldown_until: Option<std::time::Instant>,
+}
+
+static SEARXNG_PACER: std::sync::Mutex<SearxngPacer> = std::sync::Mutex::new(SearxngPacer {
+    last_call: None,
+    default_cooldown_until: None,
+});
+
+fn pace_searxng_call() {
+    if let Ok(mut guard) = SEARXNG_PACER.lock() {
+        if let Some(prev) = guard.last_call {
+            let elapsed = prev.elapsed();
+            let min_gap = std::time::Duration::from_millis(1150);
+            if elapsed < min_gap {
+                std::thread::sleep(min_gap - elapsed);
+            }
+        }
+        guard.last_call = Some(std::time::Instant::now());
+    }
+}
+
+fn searxng_default_in_cooldown() -> bool {
+    SEARXNG_PACER
+        .lock()
+        .ok()
+        .and_then(|g| g.default_cooldown_until)
+        .is_some_and(|until| std::time::Instant::now() < until)
+}
+
+fn fetch_searxng_url(url: &str, base: &str) -> Result<String, String> {
+    pace_searxng_call();
+    http_agent(10)
+        .get(url)
+        .header("User-Agent", "Utakiri/0.1.3 (Malabi)")
+        .call()
+        .map_err(|e| format!("SearXNG request failed ({base}): {e}"))?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("SearXNG read failed: {e}"))
+}
+
+fn query_searxng_json(base_url: &str, query: &str) -> Result<Vec<WebSearchHit>, String> {
+    let mut base = normalize_base_url(base_url, "");
+    if let Some(stripped) = base.strip_suffix("/search") {
+        base = stripped.trim_end_matches('/').to_string();
+    }
+    if base.is_empty() {
+        return Err("Empty SearXNG IP/URL".to_string());
+    }
+
+    let q_enc = url_encode(query);
+    if !searxng_default_in_cooldown() {
+        let default_url = format!("{base}/search?q={q_enc}&format=json");
+        let body = fetch_searxng_url(&default_url, &base)?;
+        let (hits, has_unresponsive) = parse_searxng_payload(&body)?;
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
+        if has_unresponsive && let Ok(mut guard) = SEARXNG_PACER.lock() {
+            guard.default_cooldown_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(120));
+        }
+    }
+
+    // Fallback (or cooldown fast-path) when default engines (ddg/google cse) are suspended:
+    // explicitly query reliable non-suspended engines supported by SearXNG without Bing off-topic clutter.
+    let alt_url = format!("{base}/search?q={q_enc}&format=json&engines=yahoo%2Cstartpage%2Cyoutube");
+    let alt_body = fetch_searxng_url(&alt_url, &base)?;
+    let (alt_hits, _) = parse_searxng_payload(&alt_body)?;
+    Ok(alt_hits)
+}
+
+fn parse_searxng_payload(body: &str) -> Result<(Vec<WebSearchHit>, bool), String> {
+    let root: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("SearXNG JSON error: {e}"))?;
+    let has_unresponsive = root["unresponsive_engines"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty());
+
+    let mut hits: Vec<WebSearchHit> = root["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let title = r["title"].as_str()?.trim().to_string();
+            let url = r["url"].as_str()?.trim().to_string();
+            let snippet = r["content"].as_str().unwrap_or("").trim().to_string();
+            if title.is_empty()
+                || url.is_empty()
+                || url.starts_with("http:///")
+                || url.contains("weblio.jp")
+                || url.contains("eikaiwa.dmm.com")
+                || url.contains("nativecamp.net")
+            {
+                return None;
+            }
+            Some(WebSearchHit {
+                title,
+                url,
+                snippet,
+                engine: r["engine"].as_str().unwrap_or("searxng").to_string(),
+            })
+        })
+        .take(24)
+        .collect();
+
+    // Prioritize dedicated lyric portals, then clean `(title, artist)` titles (like `Artist「Title」`), then YouTube/other.
+    hits.sort_by_key(|h| {
+        if is_lyric_or_music_url(&h.url) && !h.url.contains("youtube.com") && !h.url.contains("youtu.be") {
+            0_u8
+        } else if clean_web_result_to_song(&h.title).is_some_and(|(_, a)| !a.is_empty()) {
+            1_u8
+        } else if is_lyric_or_music_url(&h.url) {
+            2_u8
+        } else {
+            3_u8
+        }
+    });
+    hits.truncate(12);
+    Ok((hits, has_unresponsive))
+}
+
+#[cfg(test)]
+fn parse_searxng_json(body: &str) -> Result<Vec<WebSearchHit>, String> {
+    parse_searxng_payload(body).map(|(hits, _)| hits)
+}
+
+fn query_brave_json(api_key: &str, query: &str) -> Result<Vec<WebSearchHit>, String> {
+    let url = format!(
+        "https://api.search.brave.com/res/v1/web/search?q={}&count=8",
+        url_encode(query)
+    );
+    let body = http_agent(10)
+        .get(&url)
+        .header("Accept", "application/json")
+        .header("X-Subscription-Token", api_key)
+        .call()
+        .map_err(|e| format!("Brave Search failed: {e}"))?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Brave Search read error: {e}"))?;
+    parse_brave_json(&body)
+}
+
+fn parse_brave_json(body: &str) -> Result<Vec<WebSearchHit>, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Brave JSON error: {e}"))?;
+    Ok(root["web"]["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let title = r["title"].as_str()?.trim().to_string();
+            let url = r["url"].as_str()?.trim().to_string();
+            let snippet = r["description"].as_str().unwrap_or("").trim().to_string();
+            if title.is_empty() || url.is_empty() {
+                return None;
+            }
+            Some(WebSearchHit {
+                title,
+                url,
+                snippet,
+                engine: "brave".to_string(),
+            })
+        })
+        .take(8)
+        .collect())
+}
+
+fn query_serper_json(api_key: &str, query: &str) -> Result<Vec<WebSearchHit>, String> {
+    let payload = serde_json::json!({ "q": query, "num": 8 });
+    let body = http_agent(10)
+        .post("https://google.serper.dev/search")
+        .header("X-API-KEY", api_key)
+        .send_json(&payload)
+        .map_err(|e| format!("Serper failed: {e}"))?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Serper read error: {e}"))?;
+    parse_serper_json(&body)
+}
+
+fn parse_serper_json(body: &str) -> Result<Vec<WebSearchHit>, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Serper JSON error: {e}"))?;
+    Ok(root["organic"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let title = r["title"].as_str()?.trim().to_string();
+            let url = r["link"].as_str()?.trim().to_string();
+            let snippet = r["snippet"].as_str().unwrap_or("").trim().to_string();
+            if title.is_empty() || url.is_empty() {
+                return None;
+            }
+            Some(WebSearchHit {
+                title,
+                url,
+                snippet,
+                engine: "serper".to_string(),
+            })
+        })
+        .take(8)
+        .collect())
+}
+
+fn query_youtube_search_hits(query: &str) -> Result<Vec<WebSearchHit>, String> {
+    let url = format!("https://www.youtube.com/results?search_query={}", url_encode(query));
+    let html = http_agent(8)
+        .get(&url)
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/128.0 Safari/537.36",
+        )
+        .header("Accept-Language", "en,es;q=0.9,ja;q=0.8")
+        .call()
+        .map_err(|e| format!("YouTube request failed: {e}"))?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("YouTube read failed: {e}"))?;
+    Ok(parse_youtube_search_hits(&html))
+}
+
+fn parse_youtube_search_hits(html: &str) -> Vec<WebSearchHit> {
+    let marker = "var ytInitialData = ";
+    let Some(start_rel) = html.find(marker) else {
+        return Vec::new();
+    };
+    let json_start = start_rel + marker.len();
+    let Some(end_rel) = html[json_start..].find(";</script>") else {
+        return Vec::new();
+    };
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&html[json_start..json_start + end_rel])
+    else {
+        return Vec::new();
+    };
+
+    let mut hits = Vec::new();
+    collect_youtube_renderers(&root, &mut hits);
+    hits
+}
+
+fn collect_youtube_renderers(val: &serde_json::Value, out: &mut Vec<WebSearchHit>) {
+    if out.len() >= 6 {
+        return;
+    }
+    if let Some(vr) = val.get("videoRenderer") {
+        let vid_id = vr["videoId"].as_str().unwrap_or("");
+        let title = vr["title"]["runs"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|r| r["text"].as_str())
+            .or_else(|| vr["title"]["simpleText"].as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let owner = vr["ownerText"]["runs"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|r| r["text"].as_str())
+            .unwrap_or("")
+            .trim();
+        let snippet = vr["detailedMetadataSnippets"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|s| s["snippetText"]["runs"].as_array())
+            .map(|runs| {
+                runs.iter()
+                    .filter_map(|r| r["text"].as_str())
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+
+        if !vid_id.is_empty() && !title.is_empty() {
+            let full_title = if owner.is_empty() {
+                title
+            } else {
+                format!("{title} - {owner}")
+            };
+            out.push(WebSearchHit {
+                title: full_title,
+                url: format!("https://www.youtube.com/watch?v={vid_id}"),
+                snippet,
+                engine: "youtube".to_string(),
+            });
+        }
+        return;
+    }
+
+    match val {
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_youtube_renderers(item, out);
+                if out.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_, v) in map {
+                collect_youtube_renderers(v, out);
+                if out.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+static YAHOO_JP_PACER: std::sync::Mutex<SearxngPacer> = std::sync::Mutex::new(SearxngPacer {
+    last_call: None,
+    default_cooldown_until: None,
+});
+
+fn query_yahoo_jp_hits(full_query: &str) -> Result<Vec<WebSearchHit>, String> {
+    if let Ok(mut guard) = YAHOO_JP_PACER.lock() {
+        let now = std::time::Instant::now();
+        if let Some(until) = guard.default_cooldown_until
+            && now < until
+        {
+            return Err("Yahoo JP in 429 cooldown".to_string());
+        }
+        if let Some(prev) = guard.last_call {
+            let elapsed = prev.elapsed();
+            let min_gap = std::time::Duration::from_millis(1100);
+            if elapsed < min_gap {
+                std::thread::sleep(min_gap - elapsed);
+            }
+        }
+        guard.last_call = Some(std::time::Instant::now());
+    }
+
     let url = format!(
         "https://search.yahoo.co.jp/search?p={}",
-        url_encode(&format!("{lyric_hook} 歌詞"))
+        url_encode(full_query)
     );
-    let html = http_agent(8)
+    let html = match http_agent(8)
         .get(&url)
         .header(
             "User-Agent",
@@ -1206,12 +2634,128 @@ fn query_yahoo_jp_titles(lyric_hook: &str) -> Result<Vec<(String, String)>, Stri
         )
         .header("Accept-Language", "ja,en;q=0.9")
         .call()
-        .map_err(|e| format!("Yahoo JP request failed: {e}"))?
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("Yahoo JP read failed: {e}"))?;
+    {
+        Ok(mut resp) => resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("Yahoo JP read failed: {e}"))?,
+        Err(e) => {
+            let msg = e.to_string();
+            if (msg.contains("429") || msg.contains("503"))
+                && let Ok(mut guard) = YAHOO_JP_PACER.lock()
+            {
+                guard.default_cooldown_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+            }
+            return Err(format!("Yahoo JP request failed: {msg}"));
+        }
+    };
 
-    Ok(parse_yahoo_jp_titles(&html))
+    Ok(parse_yahoo_jp_hits(&html))
+}
+
+fn parse_yahoo_jp_hits(html: &str) -> Vec<WebSearchHit> {
+    let body = html.find("<body").map(|i| &html[i..]).unwrap_or(html);
+    let mut hits = Vec::new();
+    let mut pos = 0_usize;
+
+    // Extract `<a href="...">...<h3...>...</h3>...</a>` anchors carrying real target URLs
+    while let Some(rel) = body[pos..].find("<a ") {
+        let a_start = pos + rel;
+        let Some(end_rel) = body[a_start..].find("</a>") else {
+            break;
+        };
+        let a_block = &body[a_start..a_start + end_rel + 4];
+        pos = a_start + end_rel + 4;
+
+        if !(a_block.contains("<h3") || a_block.contains("sw-Card__title")) {
+            continue;
+        }
+        let href = extract_attr_value(a_block, "href").unwrap_or_default();
+        let target_url = unwrap_yahoo_redirect(&href);
+        let h3_inner = extract_tag_inner_by_marker(a_block, "<h3", "</h3>")
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| a_block.to_string());
+        let stripped = strip_html_and_entities(&h3_inner);
+        if let Some((title, artist)) = clean_web_result_to_song(&stripped) {
+            let full_title = if artist.is_empty() {
+                title
+            } else {
+                format!("{title} - {artist}")
+            };
+            if !hits.iter().any(|h: &WebSearchHit| h.title == full_title) {
+                hits.push(WebSearchHit {
+                    title: full_title,
+                    url: if target_url.is_empty() {
+                        "https://search.yahoo.co.jp".to_string()
+                    } else {
+                        target_url
+                    },
+                    snippet: String::new(),
+                    engine: "yahoo_jp".to_string(),
+                });
+                if hits.len() >= 8 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if !hits.is_empty() {
+        return hits;
+    }
+
+    // Fallback for synthetic/minimal HTML without wrapping `<a>` around `<h3>`
+    parse_yahoo_jp_titles(html)
+        .into_iter()
+        .map(|(t, a)| WebSearchHit {
+            title: if a.is_empty() { t } else { format!("{t} - {a}") },
+            url: "https://search.yahoo.co.jp".to_string(),
+            snippet: String::new(),
+            engine: "yahoo_jp".to_string(),
+        })
+        .collect()
+}
+
+fn extract_attr_value(tag_fragment: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let start = tag_fragment.find(&needle)? + needle.len();
+    let end = tag_fragment[start..].find('"')?;
+    Some(tag_fragment[start..start + end].replace("&amp;", "&"))
+}
+
+fn unwrap_yahoo_redirect(raw_href: &str) -> String {
+    if let Some(ru_idx) = raw_href.find("/RU=") {
+        let rest = &raw_href[ru_idx + 4..];
+        let enc = rest.split('/').next().unwrap_or(rest);
+        if let Some(decoded) = percent_decode_str(enc)
+            && (decoded.starts_with("http://") || decoded.starts_with("https://"))
+        {
+            return decoded;
+        }
+    }
+    raw_href.to_string()
+}
+
+fn percent_decode_str(input: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(input.len());
+    let raw = input.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%'
+            && i + 2 < raw.len()
+            && let Ok(hex) = std::str::from_utf8(&raw[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            bytes.push(val);
+            i += 3;
+            continue;
+        }
+        bytes.push(raw[i]);
+        i += 1;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 fn parse_yahoo_jp_titles(html: &str) -> Vec<(String, String)> {
@@ -1289,23 +2833,40 @@ fn clean_web_result_to_song(raw: &str) -> Option<(String, String)> {
         || s.ends_with("の動画")
         || s.ends_with("歌詞の動画")
         || s.contains("タイピング練習")
+        || s.starts_with("歌詞検索サービス")
+        || s.starts_with("歌詞検索サイト")
+        || s.starts_with("歌詞検索 ")
+        || s.starts_with("歌詞全文")
+        || s.contains("を英語で教えて")
     {
         return None;
     }
 
-    // Remove common Japanese video/lyrics site suffixes
+    // Remove common Japanese/international video & lyrics site suffixes
     for suffix in [
         " - YouTube",
+        " | TuneCore Japan",
+        " - LETRAS.COM",
+        " - Letras.com",
+        " - Genius",
+        " - Musixmatch",
         " - ニコニコ動画",
         "_哔哩哔哩",
         " - 歌ネット",
         " - うたてん",
         " - UtaTen",
+        " - 歌詞検索J-Lyric.net",
+        " - JOYSOUND.com",
+        "-カラオケ・歌詞検索",
         " - 歌詞タイム",
         " - 初音ミク Wiki - atwiki（アットウィキ）",
         " - 初音ミク Wiki",
         " - Vocaloid Lyrics Wiki - Miraheze",
         " - Vocaloid Lyrics Wiki",
+        " (Official Music Video)",
+        " (Official Video)",
+        " (Lyrics)",
+        " (Letra)",
         "ふりがな付",
         "の歌詞",
         " 歌詞",
@@ -1313,6 +2874,12 @@ fn clean_web_result_to_song(raw: &str) -> Option<(String, String)> {
     ] {
         if let Some(stripped) = s.strip_suffix(suffix) {
             s = stripped.trim().to_string();
+        }
+    }
+
+    for prefix in ["歌詞 | ", "歌詞 |", "Lyrics | ", "Letra | "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim().to_string();
         }
     }
 
@@ -1344,6 +2911,8 @@ fn clean_web_result_to_song(raw: &str) -> Option<(String, String)> {
     let (title, artist) = if let Some((l, r)) = s.split_once(" 歌詞 ") {
         let clean_r = r.trim().trim_end_matches("ふりがな付").trim().to_string();
         (l.trim().to_string(), clean_r)
+    } else if let Some((l, r)) = s.split_once(" by ") {
+        (l.trim().to_string(), r.trim().to_string())
     } else if let Some((l, r)) = s.split_once(" | ") {
         let clean_l = l.trim().trim_end_matches("の歌詞").trim().to_string();
         (clean_l, r.trim().to_string())
@@ -1353,6 +2922,8 @@ fn clean_web_result_to_song(raw: &str) -> Option<(String, String)> {
         (l.trim().to_string(), r.trim().to_string())
     } else if let Some((l, r)) = s.split_once(" - ") {
         (l.trim().to_string(), r.trim().to_string())
+    } else if let Some((artist_part, quoted_title)) = extract_jp_quoted_song(&s) {
+        (quoted_title, artist_part)
     } else {
         (s.trim().to_string(), String::new())
     };
@@ -1361,6 +2932,32 @@ fn clean_web_result_to_song(raw: &str) -> Option<(String, String)> {
         return None;
     }
     Some((title, artist))
+}
+
+fn extract_jp_quoted_song(raw: &str) -> Option<(String, String)> {
+    for (open, close) in [('「', '」'), ('『', '』')] {
+        let Some(o_idx) = raw.find(open) else {
+            continue;
+        };
+        let rest = &raw[o_idx + open.len_utf8()..];
+        let Some(c_rel) = rest.find(close) else {
+            continue;
+        };
+        let title = rest[..c_rel].trim().to_string();
+        if title.chars().count() < 2
+            || title.chars().count() > 50
+            || title.contains("歌詞")
+            || title.contains("Official")
+        {
+            continue;
+        }
+        let mut artist = raw[..o_idx].trim().to_string();
+        for prefix in ["歌ってみた", "弾き語り", "cover", "Cover"] {
+            artist = artist.trim_start_matches(prefix).trim().to_string();
+        }
+        return Some((artist, title));
+    }
+    None
 }
 
 fn fetch_vocadb_items(base_url: &str, query: &str) -> Result<Vec<serde_json::Value>, String> {
@@ -1566,6 +3163,8 @@ fn query_vocadb_english_meta(title: &str, artist: &str) -> Option<(Option<String
 }
 
 /// Look up international English release title/artist from Apple iTunes US storefront.
+/// For CJK/Hangul titles, resolves the exact JP `trackId` first so an artist-only US fallback
+/// match can never substitute an unrelated English track by the same artist (e.g. `BLEED` for `マイミライ`).
 fn query_itunes_us_english(title: &str, artist: &str) -> Option<(Option<String>, Option<String>)> {
     let clean_t = strip_all_parens(title);
     let clean_a = strip_all_parens(artist);
@@ -1577,6 +3176,73 @@ fn query_itunes_us_english(title: &str, artist: &str) -> Option<(Option<String>,
     if term.chars().count() < 2 {
         return None;
     }
+
+    let cjk_title = has_cjk_or_hangul(&clean_t);
+    let norm_clean_t = normalize_for_match(&clean_t);
+    let mut verified_track_id: Option<u64> = None;
+
+    if cjk_title {
+        let jp_url = format!(
+            "https://itunes.apple.com/search?term={}&entity=song&limit=5&country=jp",
+            url_encode(&term)
+        );
+        if let Ok(mut resp) = http_agent(6)
+            .get(&jp_url)
+            .header("User-Agent", "Utakiri/0.1 (Malabi)")
+            .call()
+            && let Ok(jp_body) = resp.body_mut().read_to_string()
+            && let Ok(jp_root) = serde_json::from_str::<serde_json::Value>(&jp_body)
+            && let Some(jp_results) = jp_root["results"].as_array()
+        {
+            for item in jp_results {
+                let Some(track) = item["trackName"].as_str() else {
+                    continue;
+                };
+                let norm_tr = normalize_for_match(track);
+                if norm_tr == norm_clean_t || norm_tr.contains(&norm_clean_t) {
+                    verified_track_id = item["trackId"].as_u64();
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut t_out: Option<String> = None;
+    let mut a_out: Option<String> = None;
+
+    if let Some(tid) = verified_track_id {
+        let lookup_url = format!("https://itunes.apple.com/lookup?id={tid}&country=us");
+        if let Ok(mut resp) = http_agent(6)
+            .get(&lookup_url)
+            .header("User-Agent", "Utakiri/0.1 (Malabi)")
+            .call()
+            && let Ok(l_body) = resp.body_mut().read_to_string()
+            && let Ok(l_root) = serde_json::from_str::<serde_json::Value>(&l_body)
+            && let Some(item) = l_root["results"].as_array().and_then(|r| r.first())
+        {
+            let track = item["trackName"].as_str().unwrap_or("").trim();
+            let it_artist = item["artistName"].as_str().unwrap_or("").trim();
+            if !track.is_empty()
+                && !is_cover_or_karaoke_track(track)
+                && !needs_title_translation(track)
+                && track.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 3
+            {
+                t_out = Some(format!("{track} ({clean_t})"));
+            }
+            if !it_artist.is_empty()
+                && !is_cover_or_karaoke_track(it_artist)
+                && !needs_title_translation(it_artist)
+                && it_artist.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2
+            {
+                a_out = Some(it_artist.to_string());
+            }
+        }
+    }
+
+    if t_out.is_some() && a_out.is_some() {
+        return Some((t_out, a_out));
+    }
+
     let url = format!(
         "https://itunes.apple.com/search?term={}&entity=song&limit=5&country=us",
         url_encode(&term)
@@ -1601,25 +3267,27 @@ fn query_itunes_us_english(title: &str, artist: &str) -> Option<(Option<String>,
         {
             continue;
         }
-        let latin_title = !needs_title_translation(track)
-            && track.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 3;
+        let latin_title = !cjk_title
+            && !needs_title_translation(track)
+            && track.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 3
+            && {
+                let norm_tr = normalize_for_match(track);
+                norm_tr == norm_clean_t || norm_tr.contains(&norm_clean_t)
+            };
         let latin_artist = !it_artist.is_empty()
             && !needs_title_translation(it_artist)
             && it_artist.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2;
-        if !latin_title && !latin_artist {
-            continue;
+        if t_out.is_none() && latin_title {
+            t_out = Some(track.to_string());
         }
-        let t_out = latin_title.then(|| {
-            if has_cjk_or_hangul(&clean_t) {
-                format!("{track} ({clean_t})")
-            } else {
-                track.to_string()
-            }
-        });
-        let a_out = latin_artist.then(|| it_artist.to_string());
-        return Some((t_out, a_out));
+        if a_out.is_none() && latin_artist {
+            a_out = Some(it_artist.to_string());
+        }
+        if t_out.is_some() || a_out.is_some() {
+            return Some((t_out, a_out));
+        }
     }
-    None
+    (t_out.is_some() || a_out.is_some()).then_some((t_out, a_out))
 }
 
 /// Prefer international/English/romaji song titles & artist names (as commonly searched on YouTube)
@@ -1634,6 +3302,7 @@ pub fn translate_song_metadata(
     artist: &str,
     detected_lang: &str,
     use_ollama: bool,
+    ollama_url: &str,
     ollama_model: &str,
 ) -> (String, String) {
     let mut out_title = format_english_preferred_title(title);
@@ -1696,9 +3365,9 @@ pub fn translate_song_metadata(
     // Step 4: Ollama fallback for known YouTube/anime/Vocaloid English/romaji titles
     if (needs_title_translation(&out_title) || needs_title_translation(&out_artist)) && use_ollama {
         let prompt = format!(
-            "Provide the official English or well-known romaji YouTube title for this Japanese/Korean song, and the romanized artist name. Reply strictly as JSON: {{\"title\":\"...\",\"artist\":\"...\"}}\nOriginal title: {out_title}\nOriginal artist: {out_artist}"
+            "Translate or romanize THIS EXACT song title into its English or well-known romaji title (preserving the exact meaning or reading of the original title—NEVER substitute a different song by the same artist). Also give the romanized artist name. Reply strictly as JSON: {{\"title\":\"...\",\"artist\":\"...\"}}\nOriginal title: {out_title}\nOriginal artist: {out_artist}"
         );
-        if let Ok(Some((llm_t, llm_a))) = run_ollama_json(&prompt, ollama_model) {
+        if let Ok(Some((llm_t, llm_a))) = run_ollama_json(&prompt, ollama_url, ollama_model) {
             if needs_title_translation(&out_title)
                 && !llm_t.is_empty()
                 && !llm_t.eq_ignore_ascii_case(out_title.trim())
@@ -1730,10 +3399,30 @@ pub fn translate_song_metadata(
     (out_title, out_artist)
 }
 
-/// Compare short live-sung transcript against full song lyrics using character trigram
-/// containment (works across Japanese/Korean/English/Spanish without word segmentation)
-/// plus best sliding-window Levenshtein similarity.
+/// Compare short live-sung transcript (or `\n`-separated multi-window chunks) against full
+/// song lyrics using character trigram containment plus best sliding-window Levenshtein similarity.
 pub fn lyric_similarity(transcript: &str, full_lyrics: &str) -> f32 {
+    let mut best = lyric_similarity_single(transcript, full_lyrics);
+    let chunks: Vec<&str> = transcript
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if chunks.len() > 1 {
+        for chunk in chunks {
+            let chunk_clean = clean_transcript(chunk);
+            if has_substantial_lyrics(&chunk_clean) {
+                let s = lyric_similarity_single(&chunk_clean, full_lyrics) * 0.96;
+                if s > best {
+                    best = s;
+                }
+            }
+        }
+    }
+    best
+}
+
+fn lyric_similarity_single(transcript: &str, full_lyrics: &str) -> f32 {
     let q = normalize_for_match(transcript);
     let doc = normalize_for_match(full_lyrics);
     if q.chars().count() < 4 || doc.chars().count() < 4 {
@@ -1750,12 +3439,21 @@ pub fn lyric_similarity(transcript: &str, full_lyrics: &str) -> f32 {
 
     let is_cjk = has_cjk_or_hangul(transcript) || has_cjk_or_hangul(full_lyrics);
     if is_cjk {
-        let q_head: String = q.chars().take(36).collect();
+        let q_chars: Vec<char> = q.chars().collect();
+        let q_head: String = q_chars.iter().take(32).collect();
+        let q_tail: String = if q_chars.len() > 36 {
+            q_chars.iter().skip(q_chars.len() - 32).collect()
+        } else {
+            String::new()
+        };
         let mut best_line = 0.0_f32;
         for line in full_lyrics.lines() {
             let nl = normalize_for_match(line);
             if nl.chars().count() >= 4 {
-                let sim = normalized_levenshtein(&q_head, &nl) as f32;
+                let mut sim = normalized_levenshtein(&q_head, &nl) as f32;
+                if !q_tail.is_empty() {
+                    sim = sim.max(normalized_levenshtein(&q_tail, &nl) as f32);
+                }
                 if sim > best_line {
                     best_line = sim;
                 }
@@ -1824,7 +3522,16 @@ fn normalize_words(s: &str) -> Vec<String> {
 fn normalize_for_match(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric())
-        .flat_map(|c| c.to_lowercase())
+        .flat_map(|c| {
+            // Fold Japanese Katakana (ァ..ヶ) into Hiragana (ぁ..ゖ) so stylized katakana lyrics
+            // match hiragana transcripts identically without false positives.
+            let mapped = if matches!(c as u32, 0x30A1..=0x30F6) {
+                char::from_u32(c as u32 - 0x60).unwrap_or(c)
+            } else {
+                c
+            };
+            mapped.to_lowercase()
+        })
         .collect()
 }
 
@@ -1895,7 +3602,39 @@ mod tests {
             "[インタビュー] 世界を魅了し続けるTravis Japan が、最新作のリリースと音楽について語ります。",
             "Genius Japan"
         ));
+        assert!(is_editorial_genius_entry(
+            "[MUSIC DECIPHER] Number_i – GOD-i (EP) 全曲読み解き",
+            "BiBi_k"
+        ));
         assert!(!is_editorial_genius_entry("フライデー・ナイト", "なとり"));
+    }
+
+    #[test]
+    fn extracts_uta_containers_strips_furigana_and_evaluates_multiline_chunks() {
+        let utaten_html = r#"<html><body><nav>メニュー</nav>
+            <div class="hiragana"><span class="ruby"><span class="rb">無敵</span><span class="rt">むてき</span></span>の笑顔で荒らすメディア<br/>
+            <span class="ruby"><span class="rb">完璧</span><span class="rt">かんぺき</span></span>で嘘つきな君は</div>
+            <footer>広告</footer></body></html>"#;
+        let extracted = extract_lyric_text_from_html(utaten_html);
+        assert_eq!(extracted, "無敵の笑顔で荒らすメディア\n完璧で嘘つきな君は");
+
+        // Chatter line 1 + actual chorus line 2 should still score high and prioritize chorus queries
+        let multi = "姿勢がさ やっぱアグラが一番 弾きやすいよね\n無敵の笑顔で荒らすメディア 完璧で嘘つきな君は";
+        assert!(lyric_similarity(multi, &extracted) >= 0.70);
+        let q = build_multi_chunk_queries(multi, false);
+        assert!(q[0].contains("無敵の笑顔"), "expected chorus query first, got {q:?}");
+    }
+
+    #[test]
+    fn parses_yahoo_jp_anchor_urls_and_unwraps_redirects() {
+        let yahoo_html = r#"<html><body>
+            <a href="https://rd.yahoo.co.jp/rss/l/websearch/RU=https%3A%2F%2Fwww.uta-net.com%2Fsong%2F393014%2F/RK=2/">
+                <h3 class="sw-Card__title"><span>コレサワ ずっと1番にしてね 歌詞 - 歌ネット</span></h3>
+            </a>
+        </body></html>"#;
+        let hits = parse_yahoo_jp_hits(yahoo_html);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://www.uta-net.com/song/393014/");
     }
 
     #[test]
@@ -1941,7 +3680,18 @@ mod tests {
             format_english_preferred_title("ブリキノダンス (Buriki no Dance)"),
             "Buriki no Dance (ブリキノダンス)"
         );
+        assert_eq!(
+            format_english_preferred_title("恋におちたら (feat. sorane & ☆Taku Takahashi)"),
+            "恋におちたら (feat. sorane & ☆Taku Takahashi)"
+        );
         assert_eq!(format_english_preferred_artist("ハチ (HACHI)"), "HACHI");
+    }
+
+    #[test]
+    fn folds_katakana_to_hiragana_in_lyric_similarity() {
+        let official = "心配してくれるのはアリガト\nアナタはトテモ いいセンパイ\n泣けるほどハードにきたえて";
+        let heard = "心配してくれるのはありがとう あなたはとてもいい先輩 泣けるほどハードに鍛えて";
+        assert!(lyric_similarity(heard, official) > 0.55);
     }
 
     #[test]
@@ -1988,10 +3738,133 @@ mod tests {
     }
 
     #[test]
+    fn genius_rank_nine_unverified_candidates_are_capped_below_match_threshold() {
+        let mut cands: Vec<TrackCandidate> = (0..12)
+            .map(|i| TrackCandidate {
+                title: format!("Unrelated Genius Hit #{i}"),
+                artist: "Someone".to_string(),
+                album: None,
+                score: if i >= 8 { 0.52 } else { 0.40 },
+                source: "Genius".to_string(),
+                snippet: String::new(),
+            })
+            .collect();
+
+        // Simulate empty/non-matching lyric query (no network match: use short 1-char basis)
+        verify_and_cap_genius_candidates(&mut cands, "z");
+        for c in &cands {
+            assert!(
+                c.score <= 0.49,
+                "unverified Genius hit {} scored {} (> 0.49!)",
+                c.title,
+                c.score
+            );
+        }
+    }
+
+    #[test]
+    fn parses_searxng_and_llm_json_safely() {
+        let searx_json = r#"{
+            "query": "yoasobi idol",
+            "results": [
+                {
+                    "title": "YOASOBI アイドル 歌詞 - 歌ネット",
+                    "url": "https://www.uta-net.com/song/335761/",
+                    "content": "無敵の笑顔で荒らすメディア",
+                    "engine": "google cse"
+                },
+                {
+                    "title": "",
+                    "url": "https://invalid.example"
+                }
+            ]
+        }"#;
+        let hits = parse_searxng_json(searx_json).expect("searxng json should parse");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].engine, "google cse");
+        assert!(hits[0].title.contains("アイドル"));
+
+        let wrapped_llm = "Thinking...\n```json\n{\"title\": \"Zange Mairi\", \"artist\": \"Hanyuu Maigo\"}\n```";
+        assert_eq!(
+            parse_llm_title_artist_json(wrapped_llm),
+            Some(("Zange Mairi".to_string(), "Hanyuu Maigo".to_string()))
+        );
+        assert_eq!(
+            parse_llm_title_artist_json(r#"{"title":"unknown","artist":""}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn guards_short_countins_and_cleans_tunecore_headings() {
+        assert!(!has_substantial_lyrics(&clean_transcript("1 2 3 4")));
+        assert!(!has_substantial_lyrics(&clean_transcript("*music* *applause*")));
+        assert!(has_substantial_lyrics("沈むように溶けてゆくように"));
+
+        let parsed = clean_web_result_to_song("歌詞 | 月が綺麗ねと言われたい！ by 柿崎ユウタ | TuneCore Japan");
+        assert_eq!(
+            parsed,
+            Some(("月が綺麗ねと言われたい！".to_string(), "柿崎ユウタ".to_string()))
+        );
+        assert_eq!(
+            clean_web_result_to_song("七月八日／the GazettE 歌詞 - 歌詞検索J-Lyric.net"),
+            Some(("七月八日".to_string(), "the GazettE".to_string()))
+        );
+    }
+
+    #[test]
+    fn enforces_stricter_genius_threshold_on_short_snippets_and_filters_named_covers() {
+        assert!((min_genius_lrc_similarity("なっちゃった ありがとう この機能すごいよな") - 0.44).abs() < 1e-6);
+        assert!((min_genius_lrc_similarity(&"あ".repeat(40)) - 0.32).abs() < 1e-6);
+        assert!((min_genius_lrc_similarity("short english phrase") - 0.44).abs() < 1e-6);
+
+        assert!(is_cover_or_karaoke_track("不可幸力(りぶcover)"));
+        assert!(is_cover_or_karaoke_track("夜に駆ける [歌ってみた]"));
+        assert!(!is_cover_or_karaoke_track("不可幸力"));
+    }
+
+    #[test]
+    fn parses_jp_quoted_youtube_titles_and_prioritizes_lyric_searxng_hits() {
+        assert_eq!(
+            clean_web_result_to_song("コレサワ「君とぬいぐるみ」Music Video"),
+            Some(("君とぬいぐるみ".to_string(), "コレサワ".to_string()))
+        );
+        assert_eq!(
+            clean_web_result_to_song("歌ってみた 稲葉浩志「マイミライ」ショートver."),
+            Some(("マイミライ".to_string(), "稲葉浩志".to_string()))
+        );
+
+        let payload = r#"{
+            "results": [
+                {"title": "broken", "url": "http:///go/v1/abc", "engine": "brave"},
+                {"title": "Roblox", "url": "https://www.roblox.com/", "engine": "bing"},
+                {"title": "7月8日 歌詞", "url": "https://utaten.com/lyric/jb20710032/", "engine": "yahoo"}
+            ],
+            "unresponsive_engines": [["google cse", "Suspended"]]
+        }"#;
+        let (hits, unresp) = parse_searxng_payload(payload).expect("payload should parse");
+        assert!(unresp);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].engine, "yahoo");
+        assert!(hits[0].url.contains("utaten.com"));
+
+        let cjk_queries = build_search_queries(
+            "かきものように思えるよ 別々の道歩いてるけど まだ少し君の方を向いてしまうよ あの頃みたいに戻りたいなんて",
+            false,
+        );
+        assert!(
+            cjk_queries
+                .iter()
+                .any(|q| q.contains("別々の道歩いてるけど") && !q.contains("かきものように")),
+            "expected clean middle CJK clause query, got {cjk_queries:?}"
+        );
+    }
+
+    #[test]
     #[ignore]
     fn live_zange_mairi_web_rescue() {
         let heard = "癒しないさ 子供騙しおまじない 逆さの地蔵 神様も神様も 夜は寂しいか いさ 状況とて変わらないような 願わくば";
-        let (cands, status) = identify_from_lyrics(heard, "ja", true, false, "qwen2.5:14b");
+        let (cands, status) = identify_from_lyrics(heard, "ja", true, false, "qwen3.5:9b");
         println!("STATUS: {status:?}");
         for c in &cands {
             println!("CAND: {:.2} | {} - {} [{}]", c.score, c.title, c.artist, c.source);
@@ -1999,7 +3872,8 @@ mod tests {
         let top = cands.first().expect("expected Zange Mairi match");
         assert!(top.title.contains("懺悔参り"), "got {:?}", top);
         assert!(top.score >= 0.70, "expected >= 0.70, got {}", top.score);
-        let (t_en, a_en) = translate_song_metadata(&top.title, &top.artist, "ja", false, "qwen2.5:14b");
+        let (t_en, a_en) =
+            translate_song_metadata(&top.title, &top.artist, "ja", false, "", "qwen3.5:9b");
         println!("ENGLISH: {t_en} - {a_en}");
         assert!(t_en.contains("Zange Mairi"), "got {t_en}");
         assert!(a_en.contains("Hanyuu Maigo"), "got {a_en}");

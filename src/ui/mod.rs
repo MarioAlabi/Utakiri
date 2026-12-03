@@ -1,8 +1,12 @@
 pub mod export_panel;
 pub mod model_manager;
+pub mod settings_modal;
 pub mod timeline;
 
-use crate::ai::identifier::{build_browser_search_url, save_to_repertoire, translate_song_metadata};
+use crate::ai::identifier::{
+    build_browser_search_url, fetch_ollama_models, save_to_repertoire, test_ollama_connection,
+    test_searxng_connection, translate_song_metadata,
+};
 use crate::ai::segmenter::detect_song_segments_from_cache;
 use crate::ai::{IdentifyEvent, apply_identification_result, identify_segments_batch};
 use crate::i18n::strings;
@@ -20,6 +24,7 @@ use crate::types::{
 };
 use crate::ui::export_panel::{ExportAction, draw_export_panel};
 use crate::ui::model_manager::{ActiveDownload, ModelManagerAction, draw_model_manager};
+use crate::ui::settings_modal::{SettingsModalAction, SettingsModalState, draw_settings_modal};
 use crate::ui::timeline::{TimelineAction, TimelineState, draw_timeline};
 use crate::video::VideoPlayer;
 use eframe::egui;
@@ -59,6 +64,8 @@ enum WorkerMsg {
     DownloadProgress(DownloadProgress),
     DownloadDone { model_id: ModelId, result: Result<(), String> },
     ExportDone(Result<Vec<PathBuf>, String>),
+    OllamaModelsLoaded(Result<Vec<String>, String>),
+    ConnTestDone(Result<String, String>),
     Error(String),
 }
 
@@ -80,6 +87,8 @@ pub struct UtakiriApp {
     copied_timer: Option<std::time::Instant>,
 
     show_models_modal: bool,
+    show_settings_modal: bool,
+    settings_modal: SettingsModalState,
     installed_cache: HashMap<ModelId, bool>,
     active_download: Option<ActiveDownload>,
     download_cancel: Arc<AtomicBool>,
@@ -115,6 +124,8 @@ impl UtakiriApp {
             end_edit: String::new(),
             copied_timer: None,
             show_models_modal: false,
+            show_settings_modal: false,
+            settings_modal: SettingsModalState::default(),
             installed_cache: HashMap::new(),
             active_download: None,
             download_cancel: Arc::new(AtomicBool::new(false)),
@@ -361,6 +372,7 @@ impl UtakiriApp {
         self.status_text = "Resolving English/international song titles...".to_string();
 
         let use_ollama = self.settings.detection.use_ollama;
+        let ollama_url = self.settings.detection.ollama_url.clone();
         let ollama_model = self.settings.detection.ollama_model.clone();
         let tx = self.tx.clone();
 
@@ -372,6 +384,7 @@ impl UtakiriApp {
                     &artist,
                     &lang,
                     use_ollama,
+                    &ollama_url,
                     &ollama_model,
                 );
                 if tt != title || ta != artist {
@@ -567,6 +580,27 @@ impl UtakiriApp {
                         }
                     }
                 }
+                WorkerMsg::OllamaModelsLoaded(res) => {
+                    self.settings_modal.conn_testing = false;
+                    match res {
+                        Ok(models) => {
+                            let count = models.len();
+                            self.settings_modal.ollama_models = models;
+                            if self.settings_modal.conn_status.is_none() {
+                                self.settings_modal.conn_status =
+                                    Some(Ok(format!("Detected {count} Ollama model(s)")));
+                            }
+                        }
+                        Err(e) => {
+                            self.settings_modal.ollama_models.clear();
+                            self.settings_modal.conn_status = Some(Err(e));
+                        }
+                    }
+                }
+                WorkerMsg::ConnTestDone(res) => {
+                    self.settings_modal.conn_testing = false;
+                    self.settings_modal.conn_status = Some(res);
+                }
                 WorkerMsg::Error(e) => {
                     self.is_busy = false;
                     self.busy_fraction = 0.0;
@@ -686,6 +720,11 @@ impl eframe::App for UtakiriApp {
                             save_settings(&self.settings);
                         }
 
+                        if ui.button(s.settings_btn).clicked() {
+                            self.settings_modal.refresh_secrets();
+                            self.show_settings_modal = true;
+                        }
+
                         let missing_core = !is_model_installed(ModelId::Yamnet)
                             || !is_model_installed(self.settings.detection.whisper_model);
                         let models_text = if missing_core {
@@ -787,6 +826,7 @@ impl eframe::App for UtakiriApp {
                             ui.add(
                                 egui::ProgressBar::new(self.busy_fraction)
                                     .desired_width(240.0)
+                                    .text(format!("{:.0}%", (self.busy_fraction * 100.0).clamp(0.0, 100.0)))
                                     .animate(true),
                             );
                         });
@@ -1174,146 +1214,84 @@ impl eframe::App for UtakiriApp {
 
                     ui.add_space(8.0);
 
-                    // Detection & AI Settings card
+                    // Compact Quick Stream Controls card (full AI/Network/Detection settings live in ⚙ Settings modal)
                     card_frame().show(ui, |ui| {
-                        egui::CollapsingHeader::new(
-                            egui::RichText::new(s.detection_settings).strong(),
-                        )
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            let mut changed = false;
-                            ui.horizontal(|ui| {
-                                ui.label(s.singing_lang);
-                                egui::ComboBox::from_id_salt("lang_hint")
-                                    .selected_text(self.settings.detection.language_hint.short_label())
-                                    .show_ui(ui, |ui| {
-                                        for hint in SingingLanguageHint::ALL {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.settings.detection.language_hint,
-                                                    hint,
-                                                    hint.short_label(),
-                                                )
-                                                .changed()
-                                            {
-                                                changed = true;
-                                            }
-                                        }
-                                    });
+                        let mut changed = false;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(s.quick_controls_title)
+                                    .strong()
+                                    .size(13.5),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button(s.settings_btn).clicked() {
+                                    self.settings_modal.refresh_secrets();
+                                    self.show_settings_modal = true;
+                                }
+                                let mode_lbl = if self.settings.detection.fast_pass {
+                                    "Fast-Pass"
+                                } else {
+                                    "Kim Vocal 2"
+                                };
+                                badge(ui, mode_lbl, Palette::ACCENT_CYAN);
+                                if self.settings.detection.use_ollama {
+                                    badge(ui, &self.settings.detection.ollama_model, Palette::ACCENT_INDIGO);
+                                }
+                                if self.settings.detection.use_gemini {
+                                    badge(ui, "Gemini", Palette::ACCENT_AMBER);
+                                }
+                            });
+                        });
 
-                                ui.separator();
-                                ui.label(s.whisper_model);
-                                egui::ComboBox::from_id_salt("whisper_tier")
-                                    .selected_text(match self.settings.detection.whisper_model {
-                                        ModelId::WhisperBase => "Base",
-                                        ModelId::WhisperSmall => "Small",
-                                        ModelId::WhisperLargeV3Turbo => "Large-v3-Turbo",
-                                        _ => "Small",
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        for tier in ModelId::WHISPER_TIERS {
-                                            let lbl = match tier {
-                                                ModelId::WhisperBase => "Base (148 MB)",
-                                                ModelId::WhisperSmall => "Small q5 (190 MB)",
-                                                ModelId::WhisperLargeV3Turbo => "Large-v3-Turbo q5 (574 MB)",
-                                                _ => "",
-                                            };
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.settings.detection.whisper_model,
-                                                    tier,
-                                                    lbl,
-                                                )
-                                                .changed()
-                                            {
-                                                changed = true;
-                                            }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(s.singing_lang);
+                            egui::ComboBox::from_id_salt("lang_hint")
+                                .selected_text(self.settings.detection.language_hint.short_label())
+                                .show_ui(ui, |ui| {
+                                    for hint in SingingLanguageHint::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.settings.detection.language_hint,
+                                                hint,
+                                                hint.short_label(),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
                                         }
-                                    });
-                            });
+                                    }
+                                });
 
-                            ui.horizontal(|ui| {
-                                changed |= ui
-                                    .checkbox(
-                                        &mut self.settings.detection.auto_identify,
-                                        s.auto_identify,
-                                    )
-                                    .changed();
-                                changed |= ui
-                                    .checkbox(
-                                        &mut self.settings.detection.isolate_vocals,
-                                        s.isolate_vocals,
-                                    )
-                                    .changed();
-                            });
-                            ui.horizontal(|ui| {
-                                changed |= ui
-                                    .checkbox(&mut self.settings.detection.use_lrclib, s.use_lrclib)
-                                    .changed();
-                                changed |= ui
-                                    .checkbox(&mut self.settings.detection.use_ollama, s.use_ollama)
-                                    .changed();
-                            });
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.settings.detection.auto_identify,
+                                    s.auto_identify,
+                                )
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut self.settings.detection.use_lrclib, s.use_lrclib)
+                                .changed();
+                        });
+
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .checkbox(
+                                    &mut self.settings.detection.isolate_vocals,
+                                    s.isolate_vocals,
+                                )
+                                .changed();
                             changed |= ui
                                 .checkbox(
                                     &mut self.settings.detection.translate_titles,
                                     s.translate_titles,
                                 )
                                 .changed();
-
-                            if self.settings.detection.use_ollama {
-                                ui.horizontal(|ui| {
-                                    ui.label("Ollama model:");
-                                    changed |= ui
-                                        .text_edit_singleline(
-                                            &mut self.settings.detection.ollama_model,
-                                        )
-                                        .changed();
-                                });
-                            }
-
-                            egui::Grid::new("seg_sliders").num_columns(2).show(ui, |ui| {
-                                ui.label(s.music_threshold);
-                                changed |= ui
-                                    .add(egui::Slider::new(
-                                        &mut self.settings.detection.music_threshold,
-                                        0.15..=0.75,
-                                    ))
-                                    .changed();
-                                ui.end_row();
-
-                                ui.label(s.min_song_secs);
-                                changed |= ui
-                                    .add(egui::Slider::new(
-                                        &mut self.settings.detection.min_song_secs,
-                                        20.0..=120.0,
-                                    ))
-                                    .changed();
-                                ui.end_row();
-
-                                ui.label(s.max_gap_secs);
-                                changed |= ui
-                                    .add(egui::Slider::new(
-                                        &mut self.settings.detection.max_gap_secs,
-                                        3.0..=30.0,
-                                    ))
-                                    .changed();
-                                ui.end_row();
-
-                                ui.label(s.probe_offset);
-                                changed |= ui
-                                    .add(egui::Slider::new(
-                                        &mut self.settings.detection.lyric_probe_offset_secs,
-                                        0.0..=60.0,
-                                    ))
-                                    .changed();
-                                ui.end_row();
-                            });
-
-                            if changed {
-                                save_settings(&self.settings);
-                            }
                         });
+
+                        if changed {
+                            save_settings(&self.settings);
+                        }
                     });
                 });
 
@@ -1684,6 +1662,47 @@ impl eframe::App for UtakiriApp {
             });
                 });
         });
+
+        // Advanced Settings Modal
+        if self.show_settings_modal {
+            match draw_settings_modal(
+                ctx,
+                &mut self.show_settings_modal,
+                self.settings.ui_lang,
+                s,
+                &mut self.settings.detection,
+                &mut self.settings_modal,
+            ) {
+                SettingsModalAction::Changed => save_settings(&self.settings),
+                SettingsModalAction::DetectOllamaModels { url } => {
+                    save_settings(&self.settings);
+                    let tx = self.tx.clone();
+                    spawn_worker(tx, move |tx| {
+                        let res = fetch_ollama_models(&url).map(|(_, m)| m);
+                        let _ = tx.send(WorkerMsg::OllamaModelsLoaded(res));
+                    });
+                }
+                SettingsModalAction::TestOllama { url, model } => {
+                    save_settings(&self.settings);
+                    let tx = self.tx.clone();
+                    spawn_worker(tx, move |tx| {
+                        let models_res = fetch_ollama_models(&url).map(|(_, m)| m);
+                        let _ = tx.send(WorkerMsg::OllamaModelsLoaded(models_res));
+                        let res = test_ollama_connection(&url, &model);
+                        let _ = tx.send(WorkerMsg::ConnTestDone(res));
+                    });
+                }
+                SettingsModalAction::TestSearxng { url } => {
+                    save_settings(&self.settings);
+                    let tx = self.tx.clone();
+                    spawn_worker(tx, move |tx| {
+                        let res = test_searxng_connection(&url);
+                        let _ = tx.send(WorkerMsg::ConnTestDone(res));
+                    });
+                }
+                SettingsModalAction::None => {}
+            }
+        }
 
         // Model Manager Modal
         if self.show_models_modal {

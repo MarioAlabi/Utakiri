@@ -9,7 +9,8 @@ use crate::models::{
 };
 use crate::types::{
     AudioExportFormat, DetectionConfig, ExportConfig, ExportMode, IdStatus, MediaInfo, ModelId,
-    NamingStyle, SingingLanguageHint, SongSegment, UiLang, VideoRotation, format_timestamp,
+    NamingStyle, SingingLanguageHint, SongSegment, UiLang, VideoRotation, WebSearchProvider,
+    format_timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -154,14 +155,38 @@ fn parse_cli_args(args: &[String]) -> Result<CliRequest, String> {
             "--detect-only" => req.detect_only = true,
             "-q" | "--quiet" => req.quiet = true,
             "--isolate-vocals" => req.detection.isolate_vocals = true,
+            "--no-isolate" => req.detection.isolate_vocals = false,
+            "--fast-pass" => req.detection.fast_pass = true,
+            "--always-isolate" => {
+                req.detection.fast_pass = false;
+                req.detection.isolate_vocals = true;
+            }
             "--offline" => req.detection.use_lrclib = false,
             "--translate-titles" => req.detection.translate_titles = true,
             "--no-translate-titles" => req.detection.translate_titles = false,
             "--ollama" => req.detection.use_ollama = true,
+            "--ollama-url" => {
+                req.detection.use_ollama = true;
+                req.detection.ollama_url = next_val(args, &mut idx, flag)?.to_string();
+            }
             "--ollama-model" => {
                 req.detection.use_ollama = true;
                 req.detection.ollama_model = next_val(args, &mut idx, flag)?.to_string();
             }
+            "--web" => {
+                req.detection.web_search_provider =
+                    parse_web_provider(next_val(args, &mut idx, flag)?)?;
+            }
+            "--searxng-url" => {
+                req.detection.web_search_provider = WebSearchProvider::Searxng;
+                req.detection.searxng_url = next_val(args, &mut idx, flag)?.to_string();
+            }
+            "--gemini" => req.detection.use_gemini = true,
+            "--gemini-model" => {
+                req.detection.use_gemini = true;
+                req.detection.gemini_model = next_val(args, &mut idx, flag)?.to_string();
+            }
+            "--no-gemini-audio" => req.detection.gemini_send_audio = false,
             "--manifest" | "--from-manifest" => {
                 req.manifest_path = Some(PathBuf::from(next_val(args, &mut idx, flag)?));
             }
@@ -710,6 +735,18 @@ fn parse_naming_style(raw: &str) -> Result<NamingStyle, String> {
     }
 }
 
+fn parse_web_provider(raw: &str) -> Result<WebSearchProvider, String> {
+    match raw.trim().to_lowercase().as_str() {
+        "builtin" | "yahoo" | "default" => Ok(WebSearchProvider::Builtin),
+        "searxng" => Ok(WebSearchProvider::Searxng),
+        "brave" => Ok(WebSearchProvider::Brave),
+        "serper" => Ok(WebSearchProvider::Serper),
+        other => Err(format!(
+            "Invalid --web '{other}'. Valid: builtin, searxng, brave, serper"
+        )),
+    }
+}
+
 fn root_help_text() -> String {
     format!(
         "utakiri {CLI_VERSION} — Local AI singing stream splitter & identifier
@@ -751,12 +788,21 @@ DETECTION & ID OPTIONS (analyze, run):
   --max-gap <SECS>       Max instrumental gap to merge (default 14)
   --padding <SECS>       Padding around segment edges (default 1.5)
   --offset <SECS>        Whisper probe offset into song (default 20)
-  --isolate-vocals       Enable Kim Vocal 2 vocal isolation before Whisper
-  --offline              Disable Genius/LRCLIB/iTunes online lookup
+  --fast-pass            Fast-Pass 2-stage pipeline (default: Kim Vocal 2 only on misses)
+  --always-isolate       Force Kim Vocal 2 upfront on every song before Whisper
+  --isolate-vocals       Allow Kim Vocal 2 vocal isolation (Pass 2 in Fast-Pass mode)
+  --no-isolate           Disable Kim Vocal 2 completely
+  --offline              Disable Genius/LRCLIB/iTunes/web online lookup
   --translate-titles     Prefer English/romaji JA/KO titles when available (default on)
   --no-translate-titles  Keep raw original JA/KO song titles
-  --ollama               Enable local Ollama fallback/refiner
-  --ollama-model <NAME>  Ollama model name (implies --ollama, default qwen2.5:14b)
+  --ollama               Enable Ollama fallback/refiner (local or --ollama-url)
+  --ollama-url <URL>     Ollama base URL (implies --ollama, default http://127.0.0.1:11434)
+  --ollama-model <NAME>  Ollama model name (implies --ollama, default qwen3.5:9b)
+  --web <BACKEND>        Web rescue engine: builtin | searxng | brave | serper
+  --searxng-url <URL>    SearXNG base URL (implies --web searxng)
+  --gemini               Enable Gemini + Google Search final fallback (reads GEMINI_API_KEY / Keyring)
+  --gemini-model <NAME>  Gemini model name (implies --gemini, default gemini-2.5-flash)
+  --no-gemini-audio      Do not attach short audio clip to Gemini when Whisper gets <14 chars
 
 EXPORT OPTIONS (export, run):
   -o, --out <DIR>        Output directory (default ~/Videos/Utakiri)
@@ -820,6 +866,37 @@ mod tests {
         assert!(req.detection.use_ollama);
         assert_eq!(req.detection.ollama_model, "qwen3:14b");
         assert!(req.json_output);
+    }
+
+    #[test]
+    fn parses_v013_homelab_and_gemini_flags() {
+        let args: Vec<String> = vec![
+            "analyze",
+            "vod.mkv",
+            "--always-isolate",
+            "--ollama-url",
+            "http://192.168.110.200:11434",
+            "--ollama-model",
+            "qwen3.5:9b",
+            "--searxng-url",
+            "http://192.168.110.200:8888",
+            "--gemini",
+            "--no-gemini-audio",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let req = parse_cli_args(&args).expect("v0.1.3 flags should parse");
+        assert!(!req.detection.fast_pass);
+        assert!(req.detection.isolate_vocals);
+        assert!(req.detection.use_ollama);
+        assert_eq!(req.detection.ollama_url, "http://192.168.110.200:11434");
+        assert_eq!(req.detection.ollama_model, "qwen3.5:9b");
+        assert_eq!(req.detection.web_search_provider, WebSearchProvider::Searxng);
+        assert_eq!(req.detection.searxng_url, "http://192.168.110.200:8888");
+        assert!(req.detection.use_gemini);
+        assert!(!req.detection.gemini_send_audio);
     }
 
     #[test]

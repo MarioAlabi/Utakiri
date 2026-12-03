@@ -17,7 +17,7 @@ flatpak build-init "$BUILD_DIR" "$APP_ID" org.freedesktop.Sdk org.freedesktop.Pl
 
 install -Dm755 "$ROOT_DIR/target/release/utakiri" "$BUILD_DIR/files/bin/utakiri-bin"
 mkdir -p "$BUILD_DIR/files/lib"
-find "$ROOT_DIR/target/release" -maxdepth 1 -name "libonnxruntime*.so*" -exec cp -P {} "$BUILD_DIR/files/lib/" \;
+find "$ROOT_DIR/target/release" -maxdepth 1 \( -name "libonnxruntime*.so*" -o -name "libwebgpu_dawn.so*" \) -exec cp -L {} "$BUILD_DIR/files/lib/" \;
 
 cat > "$BUILD_DIR/files/bin/utakiri" <<'EOF'
 #!/usr/bin/env bash
@@ -41,6 +41,7 @@ flatpak build-finish "$BUILD_DIR" \
   --socket=x11 \
   --socket=wayland \
   --socket=pulseaudio \
+  --talk-name=org.freedesktop.secrets \
   --device=dri \
   --filesystem=home \
   --filesystem=xdg-videos \

@@ -5,6 +5,7 @@ mod cli;
 mod i18n;
 mod media;
 mod models;
+mod secrets;
 mod theme;
 mod types;
 mod ui;

@@ -1,16 +1,32 @@
-use crate::ai::load_onnx_session;
+use crate::ai::load_onnx_session_with_gpu;
 use crate::models::model_dir;
 use crate::types::ModelId;
 use ndarray::Array4;
+use ort::session::Session;
 use ort::value::TensorRef;
 use rustfft::{FftPlanner, num_complex::Complex};
 use std::f32::consts::PI;
 
+/// Open a Kim Vocal 2 ONNX session once for batch reuse, preferring GPU (`WebGPU/Vulkan`).
+pub fn load_kim_vocal_session() -> Result<(Session, &'static str), String> {
+    let model_path = model_dir(ModelId::KimVocal2).join("Kim_Vocal_2.onnx");
+    load_onnx_session_with_gpu(&model_path, true)
+}
+
 /// Isolate vocals from a 44.1 kHz stereo window using Kim Vocal 2 (MDX-Net ONNX),
 /// then downsample to 16 kHz mono for Whisper transcription.
+#[cfg(test)]
 pub fn isolate_vocals_to_16k(left_44k: &[f32], right_44k: &[f32]) -> Result<Vec<f32>, String> {
-    let model_path = model_dir(ModelId::KimVocal2).join("Kim_Vocal_2.onnx");
-    let mut session = load_onnx_session(&model_path)?;
+    let (mut session, _) = load_kim_vocal_session()?;
+    isolate_vocals_with_session(&mut session, left_44k, right_44k)
+}
+
+/// Isolate vocals using an already-loaded `Kim_Vocal_2.onnx` session (avoids reloading ONNX graph per window).
+pub fn isolate_vocals_with_session(
+    session: &mut Session,
+    left_44k: &[f32],
+    right_44k: &[f32],
+) -> Result<Vec<f32>, String> {
 
     // Inspect model input shape dynamically: [batch, 4, dim_f, dim_t]
     let (dim_f, dim_t) = {
