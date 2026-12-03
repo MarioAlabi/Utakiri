@@ -14,6 +14,7 @@ use crate::media::{extract_stereo_44k_window, read_pcm_16k_window};
 use crate::models::is_model_installed;
 use crate::types::{DetectionConfig, IdStatus, ModelId, SongSegment, TrackCandidate};
 use ort::environment::Environment;
+#[cfg(not(target_os = "windows"))]
 use ort::ep::{ExecutionProvider, WebGPU};
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use std::collections::VecDeque;
@@ -36,6 +37,7 @@ pub fn shared_ort_env() -> Result<Arc<Environment>, String> {
         .clone()
 }
 
+#[cfg(not(target_os = "windows"))]
 fn has_hardware_vulkan_gpu() -> bool {
     whisper_rs::vulkan::list_devices()
         .into_iter()
@@ -57,6 +59,7 @@ pub fn load_onnx_session_with_gpu(
         .map(|n| n.get().min(8))
         .unwrap_or(4);
 
+    #[cfg(not(target_os = "windows"))]
     if prefer_gpu
         && WebGPU::is_available().unwrap_or(false)
         && has_hardware_vulkan_gpu()
@@ -79,6 +82,8 @@ pub fn load_onnx_session_with_gpu(
             return Ok((sess, "WebGPU GPU"));
         }
     }
+    #[cfg(target_os = "windows")]
+    let _ = prefer_gpu;
 
     let sess = Session::builder(&env)
         .map_err(|e| format!("ORT session builder error: {e}"))?
