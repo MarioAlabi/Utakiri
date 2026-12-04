@@ -1,16 +1,19 @@
 use crate::ai::segmenter::detect_song_segments_from_cache;
-use crate::ai::{IdentifyEvent, apply_identification_result, identify_segments_batch};
+use crate::ai::{
+    IdentifyEvent, apply_identification_result, identify_segments_batch_with_perf,
+    identify_segments_stage1_only_with_perf,
+};
 use crate::media::{
-    build_youtube_chapters, export_segments, extract_mono_16k_cached, fetch_vod_with_ytdlp,
-    format_song_label, guess_date_from_filename, probe_media,
+    build_youtube_chapters, export_segments_with_workers, extract_mono_16k_cached,
+    fetch_vod_with_ytdlp, format_song_label, guess_date_from_filename, probe_media,
 };
 use crate::models::{
     download_model, is_model_installed, load_settings, model_dir, model_spec,
 };
 use crate::types::{
     AudioExportFormat, DetectionConfig, ExportConfig, ExportMode, IdStatus, MediaInfo, ModelId,
-    NamingStyle, SingingLanguageHint, SongSegment, UiLang, VideoRotation, WebSearchProvider,
-    format_timestamp,
+    NamingStyle, PerformanceConfig, SingingLanguageHint, SongSegment, UiLang, VideoRotation,
+    WebSearchProvider, format_timestamp, probe_hardware, resolve_concurrency,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -46,10 +49,12 @@ struct CliRequest {
     manifest_path: Option<PathBuf>,
     json_output: bool,
     detect_only: bool,
+    stage1_only: bool,
     quiet: bool,
     ui_lang: UiLang,
     detection: DetectionConfig,
     export: ExportConfig,
+    performance: PerformanceConfig,
 }
 
 /// Inspect process arguments before GUI initialization.
@@ -141,10 +146,12 @@ fn parse_cli_args(args: &[String]) -> Result<CliRequest, String> {
         manifest_path: None,
         json_output: false,
         detect_only: false,
+        stage1_only: false,
         quiet: false,
         ui_lang: settings.ui_lang,
         detection: settings.detection,
         export: settings.export,
+        performance: settings.performance,
     };
 
     while idx < args.len() {
@@ -153,6 +160,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliRequest, String> {
             "-h" | "--help" => return Err(cli_help_text()),
             "--json" => req.json_output = true,
             "--detect-only" => req.detect_only = true,
+            "--stage1-only" => req.stage1_only = true,
             "-q" | "--quiet" => req.quiet = true,
             "--isolate-vocals" => req.detection.isolate_vocals = true,
             "--no-isolate" => req.detection.isolate_vocals = false,
@@ -293,7 +301,14 @@ fn execute_cli(mut req: CliRequest) -> Result<(), String> {
         }
         Subcommand::Analyze => {
             let input = req.input.clone().ok_or("Missing input")?;
-            let manifest = analyze_input(&input, &req.detection, req.detect_only, req.quiet)?;
+            let manifest = analyze_input(
+                &input,
+                &req.detection,
+                &req.performance,
+                req.detect_only,
+                req.stage1_only,
+                req.quiet,
+            )?;
             if let Some(ref path) = req.manifest_path {
                 write_manifest(path, &manifest)?;
                 log_info(req.quiet, &format!("Manifest saved: {}", path.display()));
@@ -312,11 +327,25 @@ fn execute_cli(mut req: CliRequest) -> Result<(), String> {
         Subcommand::Export => {
             let mpath = req.manifest_path.clone().ok_or("Missing --manifest")?;
             let manifest = read_manifest(&mpath)?;
-            run_export_step(&manifest, &mut req.export, req.ui_lang, req.json_output, req.quiet)
+            run_export_step(
+                &manifest,
+                &mut req.export,
+                &req.performance,
+                req.ui_lang,
+                req.json_output,
+                req.quiet,
+            )
         }
         Subcommand::Run => {
             let input = req.input.clone().ok_or("Missing input")?;
-            let manifest = analyze_input(&input, &req.detection, req.detect_only, req.quiet)?;
+            let manifest = analyze_input(
+                &input,
+                &req.detection,
+                &req.performance,
+                req.detect_only,
+                req.stage1_only,
+                req.quiet,
+            )?;
             if let Some(ref path) = req.manifest_path {
                 write_manifest(path, &manifest)?;
                 log_info(req.quiet, &format!("Manifest saved: {}", path.display()));
@@ -324,7 +353,14 @@ fn execute_cli(mut req: CliRequest) -> Result<(), String> {
             if !req.json_output && !req.quiet {
                 print_segments_table(&manifest, &req.export, req.ui_lang);
             }
-            run_export_step(&manifest, &mut req.export, req.ui_lang, req.json_output, req.quiet)
+            run_export_step(
+                &manifest,
+                &mut req.export,
+                &req.performance,
+                req.ui_lang,
+                req.json_output,
+                req.quiet,
+            )
         }
     }
 }
@@ -332,7 +368,9 @@ fn execute_cli(mut req: CliRequest) -> Result<(), String> {
 fn analyze_input(
     input: &str,
     det_cfg: &DetectionConfig,
+    perf_cfg: &PerformanceConfig,
     detect_only: bool,
+    stage1_only: bool,
     quiet: bool,
 ) -> Result<CliManifest, String> {
     let media_path = if input.starts_with("http://") || input.starts_with("https://") {
@@ -349,8 +387,13 @@ fn analyze_input(
     log_info(quiet, &format!("Probing media: {}", media_path.display()));
     let media = probe_media(&media_path)?;
 
-    log_info(quiet, "Extracting / reading 16 kHz mono audio cache...");
-    let (cache_path, _) = extract_mono_16k_cached(&media.path, media.duration_secs, 1200)?;
+    log_info(quiet, "Extracting / reading audio cache...");
+    let (cache_path, _) = extract_mono_16k_cached(
+        &media.path,
+        media.duration_secs,
+        1200,
+        perf_cfg.cache_audio_locally,
+    )?;
 
     if !is_model_installed(ModelId::Yamnet) {
         log_info(
@@ -377,9 +420,11 @@ fn analyze_input(
 
         let jobs = segments.clone();
         let collected = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let translated = Arc::new(std::sync::Mutex::new(Vec::new()));
         let col_cb = Arc::clone(&collected);
+        let tr_cb = Arc::clone(&translated);
 
-        identify_segments_batch(&media.path, &cache_path, &jobs, det_cfg, move |ev| match ev {
+        let on_event = move |ev| match ev {
             IdentifyEvent::Progress { fraction, text } => {
                 if !quiet {
                     eprintln!("[identify {:3.0}%] {text}", fraction * 100.0);
@@ -406,7 +451,35 @@ fn analyze_input(
                     ));
                 }
             }
-        })?;
+            IdentifyEvent::TitleTranslated {
+                segment_id,
+                title,
+                artist,
+            } => {
+                if let Ok(mut guard) = tr_cb.lock() {
+                    guard.push((segment_id, title, artist));
+                }
+            }
+        };
+        if stage1_only {
+            identify_segments_stage1_only_with_perf(
+                &media.path,
+                &cache_path,
+                &jobs,
+                det_cfg,
+                perf_cfg,
+                on_event,
+            )?;
+        } else {
+            identify_segments_batch_with_perf(
+                &media.path,
+                &cache_path,
+                &jobs,
+                det_cfg,
+                perf_cfg,
+                on_event,
+            )?;
+        }
 
         if let Ok(results) = collected.lock() {
             for (seg_id, transcript, lang, cands, status, tt, ta) in results.iter() {
@@ -423,6 +496,14 @@ fn analyze_input(
                 }
             }
         }
+        if let Ok(trs) = translated.lock() {
+            for (seg_id, title, artist) in trs.iter() {
+                if let Some(seg) = segments.iter_mut().find(|s| s.id == *seg_id) {
+                    seg.title = title.clone();
+                    seg.artist = artist.clone();
+                }
+            }
+        }
     }
 
     Ok(CliManifest {
@@ -436,6 +517,7 @@ fn analyze_input(
 fn run_export_step(
     manifest: &CliManifest,
     exp_cfg: &mut ExportConfig,
+    perf_cfg: &PerformanceConfig,
     ui_lang: UiLang,
     json_output: bool,
     quiet: bool,
@@ -460,11 +542,19 @@ fn run_export_step(
     );
 
     let chapters = build_youtube_chapters(&manifest.segments, exp_cfg, ui_lang);
-    let exported = export_segments(&manifest.media, &manifest.segments, exp_cfg, ui_lang, |i, tot, path| {
-        if !quiet {
-            eprintln!("[export {i}/{tot}] {path}");
-        }
-    })?;
+    let plan = resolve_concurrency(perf_cfg, &probe_hardware(), ModelId::WhisperSmall, false);
+    let exported = export_segments_with_workers(
+        &manifest.media,
+        &manifest.segments,
+        exp_cfg,
+        ui_lang,
+        plan.export_workers,
+        |i, tot, path| {
+            if !quiet {
+                eprintln!("[export {i}/{tot}] {path}");
+            }
+        },
+    )?;
 
     if json_output {
         let out = serde_json::json!({
@@ -781,6 +871,7 @@ SUBCOMMANDS:
 DETECTION & ID OPTIONS (analyze, run):
   --manifest <PATH>      Save JSON manifest (schema_version=1) to file
   --detect-only          Skip Whisper + online identification (timestamps only)
+  --stage1-only          Run only Fast-Pass Stage 1 (raw Whisper + fast online) without Kim/LLM
   --model <TIER>         Whisper model: base | small | large-v3-turbo
   --lang <CODE>          Language hint: auto | ja | ko | en | es
   --threshold <FLOAT>    Music threshold 0.05..0.95 (default 0.35)

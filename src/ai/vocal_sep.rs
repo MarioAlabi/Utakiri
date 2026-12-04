@@ -7,62 +7,53 @@ use ort::value::TensorRef;
 use rustfft::{FftPlanner, num_complex::Complex};
 use std::f32::consts::PI;
 
-/// Open a Kim Vocal 2 ONNX session once for batch reuse, preferring GPU (`WebGPU/Vulkan`).
-pub fn load_kim_vocal_session() -> Result<(Session, &'static str), String> {
-    let model_path = model_dir(ModelId::KimVocal2).join("Kim_Vocal_2.onnx");
-    load_onnx_session_with_gpu(&model_path, true)
-}
-
-/// Isolate vocals from a 44.1 kHz stereo window using Kim Vocal 2 (MDX-Net ONNX),
-/// then downsample to 16 kHz mono for Whisper transcription.
+/// Open a Kim Vocal 2 ONNX session once for batch reuse, preferring GPU (`WebGPU/Vulkan`) when `use_gpu` is true.
 #[cfg(test)]
-pub fn isolate_vocals_to_16k(left_44k: &[f32], right_44k: &[f32]) -> Result<Vec<f32>, String> {
-    let (mut session, _) = load_kim_vocal_session()?;
-    isolate_vocals_with_session(&mut session, left_44k, right_44k)
+pub fn load_kim_vocal_session() -> Result<(Session, &'static str), String> {
+    load_kim_vocal_session_with_mode(true)
 }
 
-/// Isolate vocals using an already-loaded `Kim_Vocal_2.onnx` session (avoids reloading ONNX graph per window).
-pub fn isolate_vocals_with_session(
-    session: &mut Session,
+pub fn load_kim_vocal_session_with_mode(use_gpu: bool) -> Result<(Session, &'static str), String> {
+    let model_path = model_dir(ModelId::KimVocal2).join("Kim_Vocal_2.onnx");
+    load_onnx_session_with_gpu(&model_path, use_gpu)
+}
+
+/// Inspect Kim Vocal 2 ONNX tensor `(dim_f, dim_t)` dimensions.
+pub fn kim_model_dims(session: &Session) -> Result<(usize, usize), String> {
+    let input = session
+        .inputs()
+        .first()
+        .ok_or_else(|| "Kim Vocal 2 model has no inputs".to_string())?;
+    Ok(match input.dtype().tensor_shape() {
+        Some(shape) if shape.len() == 4 => {
+            let f = usize::try_from(shape[2]).unwrap_or(3072);
+            let t = usize::try_from(shape[3]).unwrap_or(256);
+            (f, t)
+        }
+        _ => (3072, 256),
+    })
+}
+
+/// Compute MDX-Net STFT spectrogram chunks on CPU (thread-safe, zero GPU dependency).
+pub fn compute_mdx_spectrograms(
     left_44k: &[f32],
     right_44k: &[f32],
-) -> Result<Vec<f32>, String> {
-
-    // Inspect model input shape dynamically: [batch, 4, dim_f, dim_t]
-    let (dim_f, dim_t) = {
-        let input = session
-            .inputs()
-            .first()
-            .ok_or_else(|| "Kim Vocal 2 model has no inputs".to_string())?;
-        match input.dtype().tensor_shape() {
-            Some(shape) if shape.len() == 4 => {
-                let f = usize::try_from(shape[2]).unwrap_or(3072);
-                let t = usize::try_from(shape[3]).unwrap_or(256);
-                (f, t)
-            }
-            _ => (3072, 256),
-        }
-    };
-
+    dim_f: usize,
+    dim_t: usize,
+) -> (Vec<Array4<f32>>, usize) {
     let n_fft = dim_f * 2;
     let hop = 1024_usize;
     let chunk_samples = hop * (dim_t - 1);
-
     let len = left_44k.len().min(right_44k.len());
     if len == 0 {
-        return Ok(Vec::new());
+        return (Vec::new(), 0);
     }
 
     let window = hann_window(n_fft);
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(n_fft);
-    let ifft = planner.plan_fft_inverse(n_fft);
 
-    let total_out_len = len + chunk_samples + n_fft;
-    let mut out_left = vec![0.0_f32; total_out_len];
-    let mut out_right = vec![0.0_f32; total_out_len];
-    let mut norm = vec![0.0_f32; total_out_len];
-
+    let mut specs = Vec::new();
     let mut pos = 0_usize;
     while pos < len {
         let end = (pos + chunk_samples + n_fft).min(len);
@@ -85,7 +76,38 @@ pub fn isolate_vocals_with_session(
                 }
             });
         }
+        specs.push(spec);
+        pos += chunk_samples;
+    }
+    (specs, len)
+}
 
+/// Run Kim Vocal 2 ONNX inference on precomputed STFT spectrograms, iSTFT, and downsample to 16 kHz mono.
+pub fn run_kim_on_spectrograms(
+    session: &mut Session,
+    specs: &[Array4<f32>],
+    raw_len: usize,
+    dim_f: usize,
+    dim_t: usize,
+) -> Result<Vec<f32>, String> {
+    if raw_len == 0 || specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n_fft = dim_f * 2;
+    let hop = 1024_usize;
+    let chunk_samples = hop * (dim_t - 1);
+
+    let window = hann_window(n_fft);
+    let mut planner = FftPlanner::<f32>::new();
+    let ifft = planner.plan_fft_inverse(n_fft);
+
+    let total_out_len = raw_len + chunk_samples + n_fft;
+    let mut out_left = vec![0.0_f32; total_out_len];
+    let mut out_right = vec![0.0_f32; total_out_len];
+    let mut norm = vec![0.0_f32; total_out_len];
+
+    for (chunk_idx, spec) in specs.iter().enumerate() {
+        let pos = chunk_idx * chunk_samples;
         let tensor = TensorRef::from_array_view(spec.view())
             .map_err(|e| format!("MDX-Net tensor error: {e}"))?;
         let outputs = session
@@ -117,13 +139,11 @@ pub fn isolate_vocals_with_session(
                 norm[out_pos + i] += window[i] * window[i];
             }
         }
-
-        pos += chunk_samples;
     }
 
     // Mix isolated stereo vocals to mono 44.1 kHz, then linear-resample to 16 kHz
-    let mut mono_44k = Vec::with_capacity(len);
-    for i in 0..len {
+    let mut mono_44k = Vec::with_capacity(raw_len);
+    for i in 0..raw_len {
         let w = norm[i].max(1e-6);
         let l = out_left[i] / w;
         let r = out_right[i] / w;
@@ -131,6 +151,26 @@ pub fn isolate_vocals_with_session(
     }
 
     Ok(resample_linear(&mono_44k, 44_100, 16_000))
+}
+
+/// Isolate vocals from a 44.1 kHz stereo window using Kim Vocal 2 (MDX-Net ONNX),
+/// then downsample to 16 kHz mono for Whisper transcription.
+#[cfg(test)]
+pub fn isolate_vocals_to_16k(left_44k: &[f32], right_44k: &[f32]) -> Result<Vec<f32>, String> {
+    let (mut session, _) = load_kim_vocal_session()?;
+    isolate_vocals_with_session(&mut session, left_44k, right_44k)
+}
+
+/// Isolate vocals using an already-loaded `Kim_Vocal_2.onnx` session (avoids reloading ONNX graph per window).
+#[cfg(test)]
+pub fn isolate_vocals_with_session(
+    session: &mut Session,
+    left_44k: &[f32],
+    right_44k: &[f32],
+) -> Result<Vec<f32>, String> {
+    let (dim_f, dim_t) = kim_model_dims(session)?;
+    let (specs, len) = compute_mdx_spectrograms(left_44k, right_44k, dim_f, dim_t);
+    run_kim_on_spectrograms(session, &specs, len, dim_f, dim_t)
 }
 
 fn hann_window(n: usize) -> Vec<f32> {

@@ -5,22 +5,32 @@ pub mod whisper;
 
 use crate::ai::identifier::{
     IdentifyOptions, clean_transcript, has_cjk_or_hangul, has_substantial_lyrics,
-    identify_from_lyrics_with_options, identify_from_spoken_intro, save_to_repertoire,
-    translate_song_metadata,
+    identify_from_lyrics_with_options, identify_from_spoken_intro, needs_title_translation,
+    save_to_repertoire, translate_song_metadata,
 };
-use crate::ai::vocal_sep::{isolate_vocals_with_session, load_kim_vocal_session};
+use crate::ai::vocal_sep::{
+    compute_mdx_spectrograms, kim_model_dims, load_kim_vocal_session_with_mode,
+    run_kim_on_spectrograms,
+};
 use crate::ai::whisper::{WhisperEngine, WhisperResult};
-use crate::media::{extract_stereo_44k_window, read_pcm_16k_window};
+use crate::media::{
+    ensure_cached_audio_source, extract_stereo_44k_window, read_pcm_16k_window,
+};
 use crate::models::is_model_installed;
-use crate::types::{DetectionConfig, IdStatus, ModelId, SongSegment, TrackCandidate};
+use crate::types::{
+    DetectionConfig, IdStatus, ModelId, PerformanceConfig, SongSegment, TrackCandidate,
+    probe_hardware, resolve_concurrency,
+};
+use ndarray::Array4;
 use ort::environment::Environment;
 #[cfg(not(target_os = "windows"))]
 use ort::ep::{ExecutionProvider, WebGPU};
 use ort::session::{Session, builder::GraphOptimizationLevel};
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::Instant;
 
 static ORT_ENV: OnceLock<Result<Arc<Environment>, String>> = OnceLock::new();
 
@@ -110,6 +120,11 @@ pub enum IdentifyEvent {
         translated_title: Option<String>,
         translated_artist: Option<String>,
     },
+    TitleTranslated {
+        segment_id: u64,
+        title: String,
+        artist: String,
+    },
 }
 
 /// Apply identification results to a `SongSegment`, persist canonical high-confidence matches
@@ -185,29 +200,37 @@ pub fn pcm_16k_to_wav_bytes(pcm: &[f32]) -> Vec<u8> {
     out
 }
 
-fn load_window(
-    media_path: &Path,
-    cache_path: &Path,
-    start: f64,
-    dur: f64,
-    kim_session: Option<&mut Session>,
-) -> Vec<f32> {
-    if let Some(session) = kim_session {
-        match extract_stereo_44k_window(media_path, start, dur)
-            .and_then(|(l, r)| isolate_vocals_with_session(session, &l, &r))
-        {
-            Ok(vocals) if !vocals.is_empty() => vocals,
-            _ => read_pcm_16k_window(cache_path, start, dur).unwrap_or_default(),
-        }
-    } else {
-        read_pcm_16k_window(cache_path, start, dur).unwrap_or_default()
-    }
-}
-
 fn probe_window_bounds(seg: &SongSegment, offset: f64, min_dur: f64) -> (f64, f64) {
     let start = (seg.start_secs + offset).min((seg.end_secs - 10.0).max(seg.start_secs));
     let dur = (seg.end_secs - start).clamp(min_dur, 30.0);
     (start, dur)
+}
+
+fn collect_rescue_windows(seg: &SongSegment, offset_secs: f64, s1_clean_len: usize) -> Vec<(f64, f64)> {
+    let (p1_start, p1_dur) = probe_window_bounds(seg, offset_secs, 8.0);
+    let mut windows = vec![(p1_start, p1_dur)];
+    let dur = seg.duration_secs();
+    if dur < 70.0 {
+        return windows;
+    }
+
+    let mut try_push = |off: f64, min_sep: f64| {
+        let (ws, wd) = probe_window_bounds(seg, off, 10.0);
+        if windows.iter().all(|(prev_s, _)| (ws - *prev_s).abs() >= min_sep) {
+            windows.push((ws, wd));
+        }
+    };
+
+    try_push(55.0, 12.0);
+    if dur >= 110.0 {
+        let mid_offset = (dur * 0.45).clamp(72.0, (dur - 14.0).max(72.0));
+        try_push(mid_offset, 14.0);
+    }
+    if dur >= 140.0 || s1_clean_len < 45 {
+        let late_offset = (dur * 0.72).clamp(80.0, (dur - 12.0).max(80.0));
+        try_push(late_offset, 14.0);
+    }
+    windows
 }
 
 fn merge_whisper_results(r1: WhisperResult, r2: WhisperResult) -> WhisperResult {
@@ -235,55 +258,9 @@ fn merge_whisper_results(r1: WhisperResult, r2: WhisperResult) -> WhisperResult 
     }
 }
 
-fn enrich_with_chorus_windows(
-    engine: &mut WhisperEngine,
-    media_path: &Path,
-    cache_path: &Path,
-    seg: &SongSegment,
-    p1_start: f64,
-    hint: crate::types::SingingLanguageHint,
-    mut best_res: WhisperResult,
-    mut kim_sess: Option<&mut Session>,
-) -> WhisperResult {
-    let dur = seg.duration_secs();
-    if dur < 70.0 {
-        return best_res;
-    }
-
-    let mut probed_starts = vec![p1_start];
-    let mut try_probe = |offset_secs: f64, min_sep: f64, acc: WhisperResult| -> WhisperResult {
-        let (p_start, p_dur) = probe_window_bounds(seg, offset_secs, 10.0);
-        if probed_starts.iter().any(|s| (p_start - *s).abs() < min_sep) {
-            return acc;
-        }
-        probed_starts.push(p_start);
-        let win = load_window(media_path, cache_path, p_start, p_dur, kim_sess.as_deref_mut());
-        if let Ok(res) = engine.transcribe_window(&win, hint) {
-            merge_whisper_results(acc, res)
-        } else {
-            acc
-        }
-    };
-
-    // Always probe +55s (typical first chorus) on >=70s segments, and ~45% mid-chorus on >=110s.
-    best_res = try_probe(55.0, 12.0, best_res);
-    if dur >= 110.0 {
-        let mid_offset = (dur * 0.45).clamp(72.0, (dur - 14.0).max(72.0));
-        best_res = try_probe(mid_offset, 14.0, best_res);
-    }
-
-    // On long songs (>=140s) or short merged text (<45 chars), also sample late chorus (~72%).
-    let clean_len = clean_transcript(&best_res.text).chars().count();
-    if dur >= 140.0 || clean_len < 45 {
-        let late_offset = (dur * 0.72).clamp(80.0, (dur - 12.0).max(80.0));
-        best_res = try_probe(late_offset, 14.0, best_res);
-    }
-
-    best_res
-}
-
 fn maybe_transcribe_intro(
-    engine: &mut WhisperEngine,
+    engine: &WhisperEngine,
+    state: Option<&mut whisper_rs::WhisperState>,
     cache_path: &Path,
     seg: &SongSegment,
     transcript: &str,
@@ -292,11 +269,16 @@ fn maybe_transcribe_intro(
     if clean_transcript(transcript).chars().count() >= 14 || seg.start_secs < 4.0 {
         return None;
     }
+    let st = state?;
     let intro_start = (seg.start_secs - 12.0).max(0.0);
     let intro_dur = seg.start_secs - intro_start;
     read_pcm_16k_window(cache_path, intro_start, intro_dur)
         .ok()
-        .and_then(|pcm| engine.transcribe_window(&pcm, cfg.language_hint).ok())
+        .and_then(|pcm| {
+            engine
+                .transcribe_window_with_state(st, &pcm, cfg.language_hint)
+                .ok()
+        })
         .map(|ir| (ir.text, ir.detected_lang))
 }
 
@@ -319,19 +301,17 @@ fn build_identify_options<'a>(
     }
 }
 
-fn resolve_and_emit_segment(
-    seg: &SongSegment,
+fn evaluate_segment_candidates(
     transcript: String,
-    detected_lang: String,
+    detected_lang: &str,
     intro_text: Option<(String, String)>,
     audio_wav_bytes: Option<&[u8]>,
     prior_candidates: Vec<TrackCandidate>,
     cfg: &DetectionConfig,
-    cb: &dyn Fn(IdentifyEvent),
 ) -> (IdStatus, Vec<TrackCandidate>, String) {
     let opts = build_identify_options(cfg, true, audio_wav_bytes);
     let (mut candidates, mut status) =
-        identify_from_lyrics_with_options(&transcript, &detected_lang, &opts);
+        identify_from_lyrics_with_options(&transcript, detected_lang, &opts);
     if !prior_candidates.is_empty() {
         for p in prior_candidates {
             if !candidates
@@ -365,6 +345,30 @@ fn resolve_and_emit_segment(
         }
     }
 
+    (status, candidates, full_transcript)
+}
+
+fn resolve_and_emit_segment(
+    seg: &SongSegment,
+    transcript: String,
+    detected_lang: String,
+    intro_text: Option<(String, String)>,
+    audio_wav_bytes: Option<&[u8]>,
+    prior_candidates: Vec<TrackCandidate>,
+    cfg: &DetectionConfig,
+    allow_ollama_translate: bool,
+    deferred_translations: Option<&Mutex<Vec<(u64, String, String, String)>>>,
+    cb: &dyn Fn(IdentifyEvent),
+) -> (IdStatus, Vec<TrackCandidate>, String) {
+    let (status, candidates, full_transcript) = evaluate_segment_candidates(
+        transcript,
+        &detected_lang,
+        intro_text,
+        audio_wav_bytes,
+        prior_candidates,
+        cfg,
+    );
+
     emit_identified_event(
         seg.id,
         full_transcript.clone(),
@@ -372,6 +376,8 @@ fn resolve_and_emit_segment(
         candidates.clone(),
         status,
         cfg,
+        allow_ollama_translate,
+        deferred_translations,
         cb,
     );
     (status, candidates, full_transcript)
@@ -384,6 +390,8 @@ fn emit_identified_event(
     candidates: Vec<TrackCandidate>,
     status: IdStatus,
     cfg: &DetectionConfig,
+    allow_ollama_translate: bool,
+    deferred_translations: Option<&Mutex<Vec<(u64, String, String, String)>>>,
     cb: &dyn Fn(IdentifyEvent),
 ) {
     let (translated_title, translated_artist) = if cfg.translate_titles
@@ -394,10 +402,18 @@ fn emit_identified_event(
             &top.title,
             &top.artist,
             &detected_lang,
-            cfg.use_ollama,
+            cfg.use_ollama && allow_ollama_translate,
             &cfg.ollama_url,
             &cfg.ollama_model,
         );
+        if cfg.use_ollama
+            && !allow_ollama_translate
+            && (needs_title_translation(&tt) || needs_title_translation(&ta))
+            && let Some(def) = deferred_translations
+            && let Ok(mut guard) = def.lock()
+        {
+            guard.push((seg_id, tt.clone(), ta.clone(), detected_lang.clone()));
+        }
         (
             (tt != top.title).then_some(tt),
             (ta != top.artist).then_some(ta),
@@ -422,19 +438,127 @@ fn is_local_ollama_url(url: &str) -> bool {
     lower.is_empty() || lower.contains("127.0.0.1") || lower.contains("localhost")
 }
 
+/// Advance `max_frac_bits` atomically so concurrent threads never move the progress bar backwards.
+fn emit_monotonic_progress(
+    cb: &dyn Fn(IdentifyEvent),
+    max_frac_bits: &AtomicU32,
+    raw_fraction: f32,
+    text: String,
+) {
+    let clamped = raw_fraction.clamp(0.0, 1.0);
+    let mut cur = max_frac_bits.load(Ordering::Relaxed);
+    let final_frac = loop {
+        let cur_f = f32::from_bits(cur);
+        let next_f = cur_f.max(clamped);
+        let next_bits = next_f.to_bits();
+        if next_bits == cur {
+            break next_f;
+        }
+        match max_frac_bits.compare_exchange_weak(
+            cur,
+            next_bits,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break next_f,
+            Err(actual) => cur = actual,
+        }
+    };
+    cb(IdentifyEvent::Progress {
+        fraction: final_frac,
+        text,
+    });
+}
+
 /// Shared GUI + CLI identification pipeline:
 /// - **Fast-Pass (`cfg.fast_pass == true`, default):**
 ///   Stage 1 reads cached 16 kHz PCM windows directly, runs Whisper GPU, and verifies via
-///   Repertoire / LRCLIB / Genius (`>= 0.58` & `>= 40` chars, or `>= 0.65` & `>= 22` chars).
+///   Repertoire / LRCLIB / Genius (`>= 0.74` & `>= 34` chars, or `>= 0.62` & `>= 42` chars).
 ///   Stage 2 runs Kim Vocal 2 (`WebGPU Vulkan` when available, CPU fallback) + 2nd window ONLY on
 ///   unresolved songs, streaming Web/SearXNG results live to the UI as each song finishes.
 ///   Stage 3 frees Whisper/Kim VRAM and runs local Ollama / Gemini on any still-unmatched songs.
 /// - **Always Isolate (`cfg.fast_pass == false`):** runs Kim Vocal 2 upfront on every song.
-pub fn identify_segments_batch<F>(
+pub fn identify_segments_batch_with_perf<F>(
     media_path: &Path,
     cache_path: &Path,
     jobs: &[SongSegment],
     cfg: &DetectionConfig,
+    perf: &PerformanceConfig,
+    on_event: F,
+) -> Result<(), String>
+where
+    F: Fn(IdentifyEvent) + Send + Sync + 'static,
+{
+    identify_segments_batch_internal(
+        media_path,
+        cache_path,
+        jobs,
+        cfg,
+        perf,
+        false,
+        None,
+        on_event,
+    )
+}
+
+/// Cancellable variant of batch song identification (stops queueing safely and keeps finished results).
+pub fn identify_segments_batch_cancellable_with_perf<F>(
+    media_path: &Path,
+    cache_path: &Path,
+    jobs: &[SongSegment],
+    cfg: &DetectionConfig,
+    perf: &PerformanceConfig,
+    cancel: Arc<AtomicBool>,
+    on_event: F,
+) -> Result<(), String>
+where
+    F: Fn(IdentifyEvent) + Send + Sync + 'static,
+{
+    identify_segments_batch_internal(
+        media_path,
+        cache_path,
+        jobs,
+        cfg,
+        perf,
+        false,
+        Some(cancel),
+        on_event,
+    )
+}
+
+/// Run only Stage 1 (raw 16 kHz Whisper + fast LRCLIB/Genius check) and return unresolved items without Kim Vocal 2 / LLM.
+pub fn identify_segments_stage1_only_with_perf<F>(
+    media_path: &Path,
+    cache_path: &Path,
+    jobs: &[SongSegment],
+    cfg: &DetectionConfig,
+    perf: &PerformanceConfig,
+    on_event: F,
+) -> Result<(), String>
+where
+    F: Fn(IdentifyEvent) + Send + Sync + 'static,
+{
+    identify_segments_batch_internal(
+        media_path,
+        cache_path,
+        jobs,
+        cfg,
+        perf,
+        true,
+        None,
+        on_event,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn identify_segments_batch_internal<F>(
+    media_path: &Path,
+    cache_path: &Path,
+    jobs: &[SongSegment],
+    cfg: &DetectionConfig,
+    perf: &PerformanceConfig,
+    stop_after_stage1: bool,
+    cancel: Option<Arc<AtomicBool>>,
     on_event: F,
 ) -> Result<(), String>
 where
@@ -443,19 +567,54 @@ where
     if jobs.is_empty() {
         return Ok(());
     }
+    let batch_start = Instant::now();
+    let is_cancelled = |c: &Option<Arc<AtomicBool>>| {
+        c.as_ref()
+            .map(|flag| flag.load(Ordering::Relaxed))
+            .unwrap_or(false)
+    };
 
-    let mut engine = WhisperEngine::load(cfg.whisper_model)?;
     let total = jobs.len();
     let use_kim = cfg.isolate_vocals && is_model_installed(ModelId::KimVocal2);
+    let hw = probe_hardware();
+    let plan = resolve_concurrency(perf, &hw, cfg.whisper_model, use_kim);
+    let whisper_count = plan.whisper_workers.min(total).max(1);
+    let whisper_cpu_threads = (hw.cpu_threads / whisper_count).clamp(2, 6);
+
+    let mut whisper_engines = Vec::with_capacity(whisper_count);
+    for _ in 0..whisper_count {
+        whisper_engines.push(WhisperEngine::load_with_device_threads(
+            cfg.whisper_model,
+            perf.vulkan_device_id,
+            whisper_cpu_threads,
+        )?);
+    }
+    eprintln!(
+        "[utakiri] Whisper backend: {} x{} ({} CPU threads/worker) | CPU prep={} | Kim={} ({}) | Web={} (clamped vram={} ram={})",
+        whisper_engines[0].backend_label,
+        whisper_engines.len(),
+        whisper_cpu_threads,
+        plan.cpu_prep_threads,
+        plan.kim_sessions,
+        if plan.kim_on_gpu { "GPU" } else { "CPU" },
+        plan.web_workers,
+        plan.clamped_by_vram,
+        plan.clamped_by_ram
+    );
+
     let cb: Arc<dyn Fn(IdentifyEvent) + Send + Sync> = Arc::new(on_event);
     let defer_local_ollama = cfg.use_ollama && is_local_ollama_url(&cfg.ollama_url);
     let has_stage3_llm = cfg.use_gemini || defer_local_ollama;
-
-    let mut kim_bundle: Option<(Session, &'static str)> = if use_kim && !cfg.fast_pass {
-        load_kim_vocal_session().ok()
+    let deferred_translations: Arc<Mutex<Vec<(u64, String, String, String)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let total_steps: u8 = if cfg.fast_pass {
+        if has_stage3_llm { 3 } else { 2 }
+    } else if has_stage3_llm && defer_local_ollama {
+        2
     } else {
-        None
+        1
     };
+    let max_frac_bits = Arc::new(AtomicU32::new(0.02_f32.to_bits()));
 
     #[derive(Clone)]
     struct HeavyJob {
@@ -464,95 +623,205 @@ where
         detected_lang: String,
         intro_text: Option<(String, String)>,
         prior_candidates: Vec<TrackCandidate>,
+        has_extra_windows: bool,
     }
 
-    let run_stage3_llm = |llm_jobs: Vec<HeavyJob>, done_count: Arc<AtomicUsize>| {
-        if llm_jobs.is_empty() {
+    enum PreparedWin {
+        Specs {
+            specs: Vec<Array4<f32>>,
+            raw_len: usize,
+            fallback_16k: Vec<f32>,
+        },
+        Raw16k(Vec<f32>),
+    }
+
+    struct PreparedRescueSong {
+        job: HeavyJob,
+        windows: Vec<PreparedWin>,
+    }
+
+    struct IsolatedRescueSong {
+        job: HeavyJob,
+        pcm_windows: Vec<Vec<f32>>,
+    }
+
+    let run_stage3_llm = |llm_jobs: Vec<HeavyJob>,
+                          done_count: Arc<AtomicUsize>,
+                          max_fb: Arc<AtomicU32>| {
+        let pending_tr = deferred_translations
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        if (llm_jobs.is_empty() && pending_tr.is_empty()) || is_cancelled(&cancel) {
             return;
         }
+        let s3_start = Instant::now();
         let llm_total = llm_jobs.len();
-        let llm_queue: Arc<Mutex<VecDeque<HeavyJob>>> =
-            Arc::new(Mutex::new(llm_jobs.into_iter().collect()));
-        let llm_done = Arc::new(AtomicUsize::new(0));
-        let workers = 2_usize.min(llm_total.max(1));
-        let mut handles = Vec::with_capacity(workers);
-        let stage_tag = if cfg.use_ollama && cfg.use_gemini {
-            format!("{} + Gemini", cfg.ollama_model)
-        } else if cfg.use_ollama {
-            cfg.ollama_model.clone()
-        } else {
-            cfg.gemini_model.clone()
-        };
+        if llm_total > 0 {
+            eprintln!("[utakiri][Stage {total_steps}] Starting IA tie-breaker on {llm_total} songs...");
+            let llm_queue: Arc<Mutex<VecDeque<HeavyJob>>> =
+                Arc::new(Mutex::new(llm_jobs.into_iter().collect()));
+            let llm_done = Arc::new(AtomicUsize::new(0));
+            let workers = if cfg.use_gemini && !defer_local_ollama {
+                3_usize
+            } else {
+                2_usize
+            }
+            .min(llm_total.max(1));
+            let mut handles = Vec::with_capacity(workers);
 
-        for _ in 0..workers {
-            let q = Arc::clone(&llm_queue);
-            let d_cnt = Arc::clone(&done_count);
-            let l_cnt = Arc::clone(&llm_done);
-            let cfg_w = cfg.clone();
-            let cb_w = Arc::clone(&cb);
-            let cp = cache_path.to_path_buf();
-            let tag = stage_tag.clone();
+            emit_monotonic_progress(
+                cb.as_ref(),
+                &max_fb,
+                0.85,
+                format!(
+                    "Paso {total_steps}/{total_steps} · Desempate IA (listas {}/{total})",
+                    done_count.load(Ordering::Relaxed)
+                ),
+            );
 
-            handles.push(std::thread::spawn(move || loop {
-                let next_item = q.lock().ok().and_then(|mut l| l.pop_front());
-                let Some(item) = next_item else {
-                    break;
-                };
-                let wav = maybe_gemini_audio(&item.seg, &item.transcript, &cp, &cfg_w);
-                let _ = resolve_and_emit_segment(
-                    &item.seg,
-                    item.transcript,
-                    item.detected_lang,
-                    item.intro_text,
-                    wav.as_deref(),
-                    item.prior_candidates,
-                    &cfg_w,
-                    cb_w.as_ref(),
-                );
-                let ld = l_cnt.fetch_add(1, Ordering::Relaxed) + 1;
-                let td = d_cnt.fetch_add(1, Ordering::Relaxed) + 1;
-                cb_w(IdentifyEvent::Progress {
-                    fraction: (0.85 + 0.15 * (ld as f32 / llm_total as f32)).clamp(0.85, 1.0),
-                    text: format!(
-                        "Paso 3/3 · Desempate IA {tag}: {ld}/{llm_total} ({td}/{total} total)..."
-                    ),
-                });
-            }));
+            for _ in 0..workers {
+                let q = Arc::clone(&llm_queue);
+                let d_cnt = Arc::clone(&done_count);
+                let l_cnt = Arc::clone(&llm_done);
+                let m_fb = Arc::clone(&max_fb);
+                let cfg_w = cfg.clone();
+                let cb_w = Arc::clone(&cb);
+                let cp = cache_path.to_path_buf();
+                let cancel_w = cancel.clone();
+
+                handles.push(std::thread::spawn(move || loop {
+                    if is_cancelled(&cancel_w) {
+                        break;
+                    }
+                    let next_item = q.lock().ok().and_then(|mut l| l.pop_front());
+                    let Some(item) = next_item else {
+                        break;
+                    };
+                    let wav = maybe_gemini_audio(&item.seg, &item.transcript, &cp, &cfg_w);
+                    let _ = resolve_and_emit_segment(
+                        &item.seg,
+                        item.transcript,
+                        item.detected_lang,
+                        item.intro_text,
+                        wav.as_deref(),
+                        item.prior_candidates,
+                        &cfg_w,
+                        true,
+                        None,
+                        cb_w.as_ref(),
+                    );
+                    let ld = l_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                    let td = d_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                    emit_monotonic_progress(
+                        cb_w.as_ref(),
+                        &m_fb,
+                        (0.85 + 0.15 * (ld as f32 / llm_total as f32)).clamp(0.85, 1.0),
+                        format!("Paso {total_steps}/{total_steps} · Desempate IA (listas {td}/{total})"),
+                    );
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+            eprintln!(
+                "[utakiri][Stage {total_steps}] IA tie-breaker finished in {:.1}s ({llm_total} processed)",
+                s3_start.elapsed().as_secs_f64()
+            );
         }
-        for h in handles {
-            let _ = h.join();
+
+        if !pending_tr.is_empty() && !is_cancelled(&cancel) {
+            eprintln!(
+                "[utakiri][Stage {total_steps}] Running deferred Ollama title translation on {} songs...",
+                pending_tr.len()
+            );
+            for (seg_id, orig_t, orig_a, lang) in pending_tr {
+                if is_cancelled(&cancel) {
+                    break;
+                }
+                let (tt, ta) = translate_song_metadata(
+                    &orig_t,
+                    &orig_a,
+                    &lang,
+                    cfg.use_ollama,
+                    &cfg.ollama_url,
+                    &cfg.ollama_model,
+                );
+                if tt != orig_t || ta != orig_a {
+                    cb(IdentifyEvent::TitleTranslated {
+                        segment_id: seg_id,
+                        title: tt,
+                        artist: ta,
+                    });
+                }
+            }
         }
     };
 
-    if !cfg.fast_pass {
-        // Legacy / Maximum-Cleanliness path: Kim Vocal 2 upfront on every segment, streaming web live
-        let queue: Arc<Mutex<VecDeque<HeavyJob>>> = Arc::new(Mutex::new(VecDeque::new()));
-        let llm_pending: Arc<Mutex<Vec<HeavyJob>>> = Arc::new(Mutex::new(Vec::new()));
-        let producer_done = Arc::new(AtomicBool::new(false));
-        let done_count = Arc::new(AtomicUsize::new(0));
-        let workers = 3_usize.min(total.max(1));
-        let mut handles = Vec::with_capacity(workers);
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RescuePassMode {
+        FirstWindowOnly,
+        ExtraWindowsOnly,
+    }
 
-        for _ in 0..workers {
-            let q = Arc::clone(&queue);
-            let p_done = Arc::clone(&producer_done);
-            let l_pend = Arc::clone(&llm_pending);
+    // Shared bounded multithreaded rescue pipeline:
+    // Pass 2A: win1 + Kim -> Whisper -> Web; Pass 2B: extra windows 2..4 only on misses.
+    let run_one_rescue_pass = |pass_jobs: Vec<HeavyJob>,
+                               kim_sessions: Vec<Session>,
+                               mut engines: Vec<WhisperEngine>,
+                               rescue_media_path: &Path,
+                               done_count: Arc<AtomicUsize>,
+                               max_fb: Arc<AtomicU32>,
+                               mode: RescuePassMode,
+                               step_num: u8,
+                               base_frac: f32,
+                               cap_frac: f32|
+     -> (Vec<HeavyJob>, Vec<HeavyJob>, Vec<Session>, Vec<WhisperEngine>) {
+        let r_total = pass_jobs.len();
+        if r_total == 0 {
+            return (Vec::new(), Vec::new(), kim_sessions, engines);
+        }
+        let kim_dims = kim_sessions.first().and_then(|s| kim_model_dims(s).ok());
+        let prep_queue: Arc<Mutex<VecDeque<HeavyJob>>> =
+            Arc::new(Mutex::new(pass_jobs.into_iter().collect()));
+        let s2_queue: Arc<Mutex<VecDeque<HeavyJob>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let s2_producer_done = Arc::new(AtomicBool::new(false));
+        let pass2b_pending: Arc<Mutex<Vec<HeavyJob>>> = Arc::new(Mutex::new(Vec::new()));
+        let stage3_pending: Arc<Mutex<Vec<HeavyJob>>> = Arc::new(Mutex::new(Vec::new()));
+        let s2_gpu_done = Arc::new(AtomicUsize::new(0));
+        let s2_web_done = Arc::new(AtomicUsize::new(0));
+
+        // 1. Spawn Web/SearXNG lookup pool
+        let web_workers = plan.web_workers.min(r_total).max(1);
+        let mut web_handles = Vec::with_capacity(web_workers);
+        for _ in 0..web_workers {
+            let q = Arc::clone(&s2_queue);
+            let p_done = Arc::clone(&s2_producer_done);
+            let p2b_pend = Arc::clone(&pass2b_pending);
+            let s3_pend = Arc::clone(&stage3_pending);
             let d_cnt = Arc::clone(&done_count);
+            let g_cnt = Arc::clone(&s2_gpu_done);
+            let w_cnt = Arc::clone(&s2_web_done);
+            let m_fb = Arc::clone(&max_fb);
             let cfg_w = cfg.clone();
             let cb_w = Arc::clone(&cb);
             let cp = cache_path.to_path_buf();
+            let cancel_w = cancel.clone();
+            let def_tr = Arc::clone(&deferred_translations);
 
-            handles.push(std::thread::spawn(move || loop {
+            web_handles.push(std::thread::spawn(move || loop {
+                if is_cancelled(&cancel_w) {
+                    break;
+                }
                 let next_item = q.lock().ok().and_then(|mut l| l.pop_front());
                 let Some(item) = next_item else {
                     if p_done.load(Ordering::Relaxed) {
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                     continue;
                 };
 
-                // Run Web/LRCLIB/Genius immediately so UI fills live; defer local Ollama to Step 3
                 let mut immediate_cfg = cfg_w.clone();
                 if defer_local_ollama {
                     immediate_cfg.use_ollama = false;
@@ -561,134 +830,571 @@ where
                 let wav = (!defer_local_ollama)
                     .then(|| maybe_gemini_audio(&item.seg, &item.transcript, &cp, &cfg_w))
                     .flatten();
-                let (st, cands, full_tr) = resolve_and_emit_segment(
-                    &item.seg,
-                    item.transcript,
-                    item.detected_lang.clone(),
-                    item.intro_text.clone(),
-                    wav.as_deref(),
-                    item.prior_candidates,
-                    &immediate_cfg,
-                    cb_w.as_ref(),
-                );
 
-                if has_stage3_llm && defer_local_ollama && st != IdStatus::Matched {
-                    if let Ok(mut lp) = l_pend.lock() {
-                        lp.push(HeavyJob {
-                            seg: item.seg,
-                            transcript: full_tr,
-                            detected_lang: item.detected_lang,
-                            intro_text: item.intro_text,
-                            prior_candidates: cands,
-                        });
+                let td = match mode {
+                    RescuePassMode::FirstWindowOnly => {
+                        let (st, cands, full_tr) = evaluate_segment_candidates(
+                            item.transcript,
+                            &item.detected_lang,
+                            item.intro_text.clone(),
+                            wav.as_deref(),
+                            item.prior_candidates,
+                            &immediate_cfg,
+                        );
+                        if st == IdStatus::Matched || !item.has_extra_windows {
+                            emit_identified_event(
+                                item.seg.id,
+                                full_tr.clone(),
+                                item.detected_lang.clone(),
+                                cands.clone(),
+                                st,
+                                &immediate_cfg,
+                                !defer_local_ollama,
+                                Some(def_tr.as_ref()),
+                                cb_w.as_ref(),
+                            );
+                            if has_stage3_llm && defer_local_ollama && st != IdStatus::Matched {
+                                if let Ok(mut sp) = s3_pend.lock() {
+                                    sp.push(HeavyJob {
+                                        seg: item.seg,
+                                        transcript: full_tr,
+                                        detected_lang: item.detected_lang,
+                                        intro_text: item.intro_text,
+                                        prior_candidates: cands,
+                                        has_extra_windows: false,
+                                    });
+                                }
+                                d_cnt.load(Ordering::Relaxed)
+                            } else {
+                                d_cnt.fetch_add(1, Ordering::Relaxed) + 1
+                            }
+                        } else {
+                            if let Ok(mut p2b) = p2b_pend.lock() {
+                                p2b.push(HeavyJob {
+                                    seg: item.seg,
+                                    transcript: full_tr,
+                                    detected_lang: item.detected_lang,
+                                    intro_text: item.intro_text,
+                                    prior_candidates: cands,
+                                    has_extra_windows: false,
+                                });
+                            }
+                            d_cnt.load(Ordering::Relaxed)
+                        }
                     }
-                } else {
-                    let done = d_cnt.fetch_add(1, Ordering::Relaxed) + 1;
-                    cb_w(IdentifyEvent::Progress {
-                        fraction: (done as f32 / total as f32).clamp(0.05, if has_stage3_llm { 0.85 } else { 1.0 }),
-                        text: format!("Identificando letras: {done}/{total} canciones..."),
-                    });
-                }
+                    RescuePassMode::ExtraWindowsOnly => {
+                        let (st, cands, full_tr) = resolve_and_emit_segment(
+                            &item.seg,
+                            item.transcript,
+                            item.detected_lang.clone(),
+                            item.intro_text.clone(),
+                            wav.as_deref(),
+                            item.prior_candidates,
+                            &immediate_cfg,
+                            !defer_local_ollama,
+                            Some(def_tr.as_ref()),
+                            cb_w.as_ref(),
+                        );
+                        if has_stage3_llm && defer_local_ollama && st != IdStatus::Matched {
+                            if let Ok(mut sp) = s3_pend.lock() {
+                                sp.push(HeavyJob {
+                                    seg: item.seg,
+                                    transcript: full_tr,
+                                    detected_lang: item.detected_lang,
+                                    intro_text: item.intro_text,
+                                    prior_candidates: cands,
+                                    has_extra_windows: false,
+                                });
+                            }
+                            d_cnt.load(Ordering::Relaxed)
+                        } else {
+                            d_cnt.fetch_add(1, Ordering::Relaxed) + 1
+                        }
+                    }
+                };
+
+                let wd = w_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                let gd = g_cnt.load(Ordering::Relaxed);
+                let frac = base_frac
+                    + (cap_frac - base_frac) * ((gd + wd) as f32 / (2.0 * r_total as f32));
+                emit_monotonic_progress(
+                    cb_w.as_ref(),
+                    &m_fb,
+                    frac,
+                    format!("Paso {step_num}/{total_steps} · Rescate (listas {td}/{total})"),
+                );
             }));
         }
 
-        let kim_label = kim_bundle.as_ref().map(|(_, lbl)| *lbl).unwrap_or("Directo");
-        for (i, seg) in jobs.iter().enumerate() {
-            cb(IdentifyEvent::Progress {
-                fraction: ((i as f32 + 0.1) / total as f32).min(0.85),
-                text: format!(
-                    "Transcribiendo {}/{total} [Kim: {kim_label} · {}]...",
-                    i + 1,
-                    engine.backend_label
-                ),
-            });
-            let (p1_start, p1_dur) = probe_window_bounds(seg, cfg.lyric_probe_offset_secs, 8.0);
-            let win1 = load_window(
-                media_path,
-                cache_path,
-                p1_start,
-                p1_dur,
-                kim_bundle.as_mut().map(|(s, _)| s),
-            );
-            let chosen = engine.transcribe_window(&win1, cfg.language_hint).map(|res1| {
-                enrich_with_chorus_windows(
-                    &mut engine,
-                    media_path,
-                    cache_path,
-                    seg,
-                    p1_start,
-                    cfg.language_hint,
-                    res1,
-                    kim_bundle.as_mut().map(|(s, _)| s),
-                )
-            });
+        // Bounded channel from Kim (or CPU Prep) -> Whisper
+        let (tx_iso, rx_iso) = mpsc::sync_channel::<IsolatedRescueSong>(4);
+        let rx_iso = Arc::new(Mutex::new(rx_iso));
 
-            match chosen {
-                Ok(res) => {
-                    let intro_text =
-                        maybe_transcribe_intro(&mut engine, cache_path, seg, &res.text, cfg);
-                    if let Ok(mut q) = queue.lock() {
-                        q.push_back(HeavyJob {
-                            seg: seg.clone(),
-                            transcript: res.text,
-                            detected_lang: res.detected_lang,
-                            intro_text,
-                            prior_candidates: Vec::new(),
-                        });
+        let cpu_workers = plan.cpu_prep_threads.min(r_total).max(1);
+        let mut prep_handles = Vec::with_capacity(cpu_workers);
+        let mut kim_handles = Vec::with_capacity(kim_sessions.len());
+
+        if let Some((dim_f, dim_t)) = kim_dims
+            && !kim_sessions.is_empty()
+        {
+            let cap = (cpu_workers + 2).min(6);
+            let (tx_prep, rx_prep) = mpsc::sync_channel::<PreparedRescueSong>(cap);
+            let rx_prep = Arc::new(Mutex::new(rx_prep));
+
+            // 2A. CPU Prep pool: parallel ffmpeg 44.1 kHz extraction + rustfft STFT
+            for _ in 0..cpu_workers {
+                let pq = Arc::clone(&prep_queue);
+                let tx_p = tx_prep.clone();
+                let mp = rescue_media_path.to_path_buf();
+                let cp = cache_path.to_path_buf();
+                let off = cfg.lyric_probe_offset_secs;
+                let cancel_w = cancel.clone();
+
+                prep_handles.push(std::thread::spawn(move || loop {
+                    if is_cancelled(&cancel_w) {
+                        break;
                     }
+                    let next_job = pq.lock().ok().and_then(|mut l| l.pop_front());
+                    let Some(mut job) = next_job else {
+                        break;
+                    };
+                    let s1_clean_len = clean_transcript(&job.transcript).chars().count();
+                    let all_bounds = collect_rescue_windows(&job.seg, off, s1_clean_len);
+                    let bounds: Vec<(f64, f64)> = match mode {
+                        RescuePassMode::FirstWindowOnly => {
+                            job.has_extra_windows = all_bounds.len() > 1;
+                            all_bounds.into_iter().take(1).collect()
+                        }
+                        RescuePassMode::ExtraWindowsOnly => all_bounds.into_iter().skip(1).collect(),
+                    };
+                    let mut windows = Vec::with_capacity(bounds.len());
+                    for (ws, wd) in bounds {
+                        let fb = read_pcm_16k_window(&cp, ws, wd).unwrap_or_default();
+                        match extract_stereo_44k_window(&mp, ws, wd) {
+                            Ok((l, r)) => {
+                                let (specs, raw_len) =
+                                    compute_mdx_spectrograms(&l, &r, dim_f, dim_t);
+                                windows.push(PreparedWin::Specs {
+                                    specs,
+                                    raw_len,
+                                    fallback_16k: fb,
+                                });
+                            }
+                            Err(_) => windows.push(PreparedWin::Raw16k(fb)),
+                        }
+                    }
+                    if tx_p.send(PreparedRescueSong { job, windows }).is_err() {
+                        break;
+                    }
+                }));
+            }
+            drop(tx_prep);
+
+            // 2B. Kim Vocal 2 ONNX inference pool (returns sessions for Pass 2B reuse)
+            for mut sess in kim_sessions {
+                let rx_p = Arc::clone(&rx_prep);
+                let tx_i = tx_iso.clone();
+                let cancel_w = cancel.clone();
+                kim_handles.push(std::thread::spawn(move || {
+                    loop {
+                        if is_cancelled(&cancel_w) {
+                            break;
+                        }
+                        let next_prep = rx_p.lock().ok().and_then(|r| r.recv().ok());
+                        let Some(prep) = next_prep else {
+                            break;
+                        };
+                        let mut pcm_windows = Vec::with_capacity(prep.windows.len());
+                        for win in prep.windows {
+                            let pcm = match win {
+                                PreparedWin::Specs {
+                                    specs,
+                                    raw_len,
+                                    fallback_16k,
+                                } => match run_kim_on_spectrograms(
+                                    &mut sess,
+                                    &specs,
+                                    raw_len,
+                                    dim_f,
+                                    dim_t,
+                                ) {
+                                    Ok(v) if !v.is_empty() => v,
+                                    _ => fallback_16k,
+                                },
+                                PreparedWin::Raw16k(v) => v,
+                            };
+                            pcm_windows.push(pcm);
+                        }
+                        if tx_i
+                            .send(IsolatedRescueSong {
+                                job: prep.job,
+                                pcm_windows,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    sess
+                }));
+            }
+        } else {
+            // No Kim Vocal 2 available/used: CPU prep reads cached 16 kHz PCM windows directly
+            for _ in 0..cpu_workers.min(2) {
+                let pq = Arc::clone(&prep_queue);
+                let tx_i = tx_iso.clone();
+                let cp = cache_path.to_path_buf();
+                let off = cfg.lyric_probe_offset_secs;
+                let cancel_w = cancel.clone();
+
+                prep_handles.push(std::thread::spawn(move || loop {
+                    if is_cancelled(&cancel_w) {
+                        break;
+                    }
+                    let next_job = pq.lock().ok().and_then(|mut l| l.pop_front());
+                    let Some(mut job) = next_job else {
+                        break;
+                    };
+                    let s1_clean_len = clean_transcript(&job.transcript).chars().count();
+                    let all_bounds = collect_rescue_windows(&job.seg, off, s1_clean_len);
+                    let bounds: Vec<(f64, f64)> = match mode {
+                        RescuePassMode::FirstWindowOnly => {
+                            job.has_extra_windows = all_bounds.len() > 1;
+                            all_bounds.into_iter().take(1).collect()
+                        }
+                        RescuePassMode::ExtraWindowsOnly => all_bounds.into_iter().skip(1).collect(),
+                    };
+                    let pcm_windows = bounds
+                        .into_iter()
+                        .map(|(ws, wd)| read_pcm_16k_window(&cp, ws, wd).unwrap_or_default())
+                        .collect();
+                    if tx_i.send(IsolatedRescueSong { job, pcm_windows }).is_err() {
+                        break;
+                    }
+                }));
+            }
+        }
+        drop(tx_iso);
+
+        // 2C. Whisper transcription pool (reusing loaded Vulkan engines + single WhisperState per worker)
+        let wh_count = engines.len().min(r_total).max(1);
+        let mut idle_engines: Vec<WhisperEngine> = engines.drain(wh_count..).collect();
+        let mut wh_handles = Vec::with_capacity(wh_count);
+        for engine in engines.drain(..wh_count) {
+            let rx_i = Arc::clone(&rx_iso);
+            let sq = Arc::clone(&s2_queue);
+            let g_cnt = Arc::clone(&s2_gpu_done);
+            let w_cnt = Arc::clone(&s2_web_done);
+            let d_cnt = Arc::clone(&done_count);
+            let m_fb = Arc::clone(&max_fb);
+            let cb_w = Arc::clone(&cb);
+            let cp = cache_path.to_path_buf();
+            let cfg_w = cfg.clone();
+            let cancel_w = cancel.clone();
+
+            wh_handles.push(std::thread::spawn(move || {
+                let mut wh_state = engine.create_state().ok();
+                loop {
+                    if is_cancelled(&cancel_w) {
+                        break;
+                    }
+                    let next_iso = rx_i.lock().ok().and_then(|r| r.recv().ok());
+                    let Some(iso) = next_iso else {
+                        break;
+                    };
+                    let Some(ref mut st) = wh_state else {
+                        break;
+                    };
+                    let mut job = iso.job;
+                    let base_res = WhisperResult {
+                        text: job.transcript.clone(),
+                        detected_lang: job.detected_lang.clone(),
+                    };
+                    let mut best_res = base_res;
+                    let mut iter = iso.pcm_windows.into_iter();
+                    match mode {
+                        RescuePassMode::FirstWindowOnly => {
+                            if let Some(win1) = iter.next()
+                                && let Ok(k_res) =
+                                    engine.transcribe_window_with_state(st, &win1, cfg_w.language_hint)
+                                && clean_transcript(&k_res.text).chars().count()
+                                    >= clean_transcript(&best_res.text).chars().count()
+                            {
+                                best_res = k_res;
+                            }
+                            job.transcript = best_res.text;
+                            job.detected_lang = best_res.detected_lang;
+                            if !job.has_extra_windows {
+                                job.intro_text = maybe_transcribe_intro(
+                                    &engine,
+                                    Some(st),
+                                    &cp,
+                                    &job.seg,
+                                    &job.transcript,
+                                    &cfg_w,
+                                );
+                            }
+                        }
+                        RescuePassMode::ExtraWindowsOnly => {
+                            for chorus_pcm in iter {
+                                if is_cancelled(&cancel_w) {
+                                    break;
+                                }
+                                if let Ok(c_res) = engine.transcribe_window_with_state(
+                                    st,
+                                    &chorus_pcm,
+                                    cfg_w.language_hint,
+                                ) {
+                                    best_res = merge_whisper_results(best_res, c_res);
+                                }
+                            }
+                            job.transcript = best_res.text;
+                            job.detected_lang = best_res.detected_lang;
+                            job.intro_text = maybe_transcribe_intro(
+                                &engine,
+                                Some(st),
+                                &cp,
+                                &job.seg,
+                                &job.transcript,
+                                &cfg_w,
+                            );
+                        }
+                    }
+                    if let Ok(mut q) = sq.lock() {
+                        q.push_back(job);
+                    }
+                    let gd = g_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                    let wd = w_cnt.load(Ordering::Relaxed);
+                    let td = d_cnt.load(Ordering::Relaxed);
+                    let frac = base_frac
+                        + (cap_frac - base_frac) * ((gd + wd) as f32 / (2.0 * r_total as f32));
+                    emit_monotonic_progress(
+                        cb_w.as_ref(),
+                        &m_fb,
+                        frac,
+                        format!("Paso {step_num}/{total_steps} · Rescate (listas {td}/{total})"),
+                    );
                 }
-                Err(e) => {
-                    cb(IdentifyEvent::SegmentIdentified {
-                        segment_id: seg.id,
-                        transcript: format!("[Error: {e}]"),
-                        detected_lang: String::new(),
-                        candidates: Vec::new(),
-                        status: IdStatus::Unidentified,
-                        translated_title: None,
-                        translated_artist: None,
-                    });
-                    done_count.fetch_add(1, Ordering::Relaxed);
+                drop(wh_state);
+                engine
+            }));
+        }
+
+        for h in prep_handles {
+            let _ = h.join();
+        }
+        let mut returned_kim = Vec::with_capacity(kim_handles.len());
+        for h in kim_handles {
+            if let Ok(sess) = h.join() {
+                returned_kim.push(sess);
+            }
+        }
+        let mut returned_engines = Vec::with_capacity(wh_handles.len() + idle_engines.len());
+        for h in wh_handles {
+            if let Ok(eng) = h.join() {
+                returned_engines.push(eng);
+            }
+        }
+        returned_engines.append(&mut idle_engines);
+        s2_producer_done.store(true, Ordering::Relaxed);
+        for h in web_handles {
+            let _ = h.join();
+        }
+
+        let p2b = pass2b_pending
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        let s3 = stage3_pending
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        (p2b, s3, returned_kim, returned_engines)
+    };
+
+    let run_rescue_pipeline = |rescue_jobs: Vec<HeavyJob>,
+                               engines: Vec<WhisperEngine>,
+                               done_count: Arc<AtomicUsize>,
+                               max_fb: Arc<AtomicU32>,
+                               step_num: u8,
+                               base_frac: f32,
+                               cap_frac: f32|
+     -> Vec<HeavyJob> {
+        let r_total = rescue_jobs.len();
+        if r_total == 0 {
+            return Vec::new();
+        }
+        let rescue_start = Instant::now();
+        eprintln!(
+            "[utakiri][Stage {step_num}] Starting two-tier rescue pipeline on {r_total} songs (kim={}, whisper={}, web={})...",
+            if use_kim { plan.kim_sessions } else { 0 },
+            engines.len().min(r_total).max(1),
+            plan.web_workers.min(r_total).max(1)
+        );
+
+        let mut kim_sessions: Vec<Session> = Vec::new();
+        let rescue_media_path = if use_kim && perf.cache_audio_locally {
+            ensure_cached_audio_source(media_path).unwrap_or_else(|| media_path.to_path_buf())
+        } else {
+            media_path.to_path_buf()
+        };
+        if use_kim {
+            eprintln!(
+                "[utakiri][Stage {step_num}] Kim audio source: {}",
+                if rescue_media_path != media_path {
+                    "local cache (audio_src.mka)"
+                } else {
+                    "original media"
+                }
+            );
+            let done_now = done_count.load(Ordering::Relaxed);
+            emit_monotonic_progress(
+                cb.as_ref(),
+                &max_fb,
+                base_frac,
+                format!("Paso {step_num}/{total_steps} · Rescate (listas {done_now}/{total})"),
+            );
+            let target_kim = plan.kim_sessions.min(r_total).max(1);
+            for _ in 0..target_kim {
+                if let Ok((sess, _)) = load_kim_vocal_session_with_mode(plan.kim_on_gpu) {
+                    kim_sessions.push(sess);
+                } else {
+                    break;
                 }
             }
         }
 
-        producer_done.store(true, Ordering::Relaxed);
-        for h in handles {
-            let _ = h.join();
-        }
-        drop(kim_bundle);
-        drop(engine); // Free GPU VRAM before local Ollama runs
+        let mid_frac = base_frac + (cap_frac - base_frac) * 0.75;
+        let pass2a_start = Instant::now();
+        let (pass2b_jobs, mut stage3_jobs, returned_kim, returned_engines) = run_one_rescue_pass(
+            rescue_jobs,
+            kim_sessions,
+            engines,
+            &rescue_media_path,
+            Arc::clone(&done_count),
+            Arc::clone(&max_fb),
+            RescuePassMode::FirstWindowOnly,
+            step_num,
+            base_frac,
+            mid_frac,
+        );
+        let matched_2a = r_total.saturating_sub(pass2b_jobs.len() + stage3_jobs.len());
+        eprintln!(
+            "[utakiri][Stage {step_num}A] Win1 finished in {:.1}s: {matched_2a}/{r_total} matched, {} queued for extra windows",
+            pass2a_start.elapsed().as_secs_f64(),
+            pass2b_jobs.len()
+        );
 
-        let llm_jobs = llm_pending
-            .lock()
-            .map(|mut v| std::mem::take(&mut *v))
-            .unwrap_or_default();
-        run_stage3_llm(llm_jobs, done_count);
+        if !pass2b_jobs.is_empty() && !is_cancelled(&cancel) {
+            let p2b_total = pass2b_jobs.len();
+            let pass2b_start = Instant::now();
+            let (_, more_s3, rk, re) = run_one_rescue_pass(
+                pass2b_jobs,
+                returned_kim,
+                returned_engines,
+                &rescue_media_path,
+                Arc::clone(&done_count),
+                Arc::clone(&max_fb),
+                RescuePassMode::ExtraWindowsOnly,
+                step_num,
+                mid_frac,
+                cap_frac,
+            );
+            drop(rk);
+            drop(re);
+            let p2b_resolved = p2b_total.saturating_sub(more_s3.len());
+            eprintln!(
+                "[utakiri][Stage {step_num}B] Extra windows finished in {:.1}s: {p2b_resolved}/{p2b_total} resolved (<50% queued for IA: {})",
+                pass2b_start.elapsed().as_secs_f64(),
+                more_s3.len()
+            );
+            stage3_jobs.extend(more_s3);
+        } else {
+            drop(returned_kim);
+            drop(returned_engines);
+        }
+
+        eprintln!(
+            "[utakiri][Stage {step_num}] Rescue finished in {:.1}s: {}/{} resolved (<50% queued for IA: {})",
+            rescue_start.elapsed().as_secs_f64(),
+            r_total.saturating_sub(stage3_jobs.len()),
+            r_total,
+            stage3_jobs.len()
+        );
+        stage3_jobs
+    };
+
+    if !cfg.fast_pass {
+        let done_count = Arc::new(AtomicUsize::new(0));
+        let legacy_jobs: Vec<HeavyJob> = jobs
+            .iter()
+            .map(|seg| HeavyJob {
+                seg: seg.clone(),
+                transcript: String::new(),
+                detected_lang: String::new(),
+                intro_text: None,
+                prior_candidates: Vec::new(),
+                has_extra_windows: false,
+            })
+            .collect();
+        let cap = if has_stage3_llm && defer_local_ollama {
+            0.84
+        } else {
+            1.0
+        };
+        let llm_jobs = run_rescue_pipeline(
+            legacy_jobs,
+            whisper_engines,
+            Arc::clone(&done_count),
+            Arc::clone(&max_frac_bits),
+            1,
+            0.05,
+            cap,
+        );
+        run_stage3_llm(llm_jobs, done_count, max_frac_bits);
         return Ok(());
     }
 
-    // === FAST-PASS STAGE 1: raw 16 kHz cache + Whisper GPU + fast metadata lookup ===
+    // === FAST-PASS STAGE 1: raw 16 kHz cache + Whisper GPU pool + Web lookup pool ===
+    let s1_start = Instant::now();
+    eprintln!(
+        "[utakiri][Stage 1] Starting fast-pass on {total} songs (whisper={}, web={})...",
+        whisper_engines.len(),
+        plan.web_workers.min(total).max(1)
+    );
     struct Stage1Job {
         seg: SongSegment,
         transcript: String,
         detected_lang: String,
     }
 
+    let s1_jobs_queue: Arc<Mutex<VecDeque<SongSegment>>> =
+        Arc::new(Mutex::new(jobs.iter().cloned().collect()));
     let s1_queue: Arc<Mutex<VecDeque<Stage1Job>>> = Arc::new(Mutex::new(VecDeque::new()));
     let s1_producer_done = Arc::new(AtomicBool::new(false));
     let stage2_pending: Arc<Mutex<Vec<HeavyJob>>> = Arc::new(Mutex::new(Vec::new()));
     let done_count = Arc::new(AtomicUsize::new(0));
+    let s1_whisper_done = Arc::new(AtomicUsize::new(0));
+    let s1_web_done = Arc::new(AtomicUsize::new(0));
 
-    let s1_workers = 3_usize.min(total.max(1));
-    let mut s1_handles = Vec::with_capacity(s1_workers);
-    for _ in 0..s1_workers {
+    let s1_web_workers = plan.web_workers.min(total).max(1);
+    let mut s1_web_handles = Vec::with_capacity(s1_web_workers);
+    for _ in 0..s1_web_workers {
         let q = Arc::clone(&s1_queue);
         let p_done = Arc::clone(&s1_producer_done);
         let s2_list = Arc::clone(&stage2_pending);
         let d_cnt = Arc::clone(&done_count);
+        let w_cnt = Arc::clone(&s1_whisper_done);
+        let web_cnt = Arc::clone(&s1_web_done);
+        let m_fb = Arc::clone(&max_frac_bits);
         let cfg_w = cfg.clone();
         let cb_w = Arc::clone(&cb);
-        s1_handles.push(std::thread::spawn(move || loop {
+        let cancel_w = cancel.clone();
+        let def_tr = Arc::clone(&deferred_translations);
+        s1_web_handles.push(std::thread::spawn(move || loop {
+            if is_cancelled(&cancel_w) {
+                break;
+            }
             let next_item = q.lock().ok().and_then(|mut l| l.pop_front());
             let Some(item) = next_item else {
                 if p_done.load(Ordering::Relaxed) {
@@ -708,7 +1414,18 @@ where
             let fast_resolved = has_substantial_lyrics(&cleaned_s1)
                 && ((top_score >= 0.74 && clean_len >= 34)
                     || (top_score >= 0.62 && clean_len >= 42));
-            if fast_resolved {
+            let done = if fast_resolved {
+                if let Some(top) = cands.first() {
+                    eprintln!(
+                        "[utakiri][Stage 1] PASS Seg #{:02} | {:.0}% | {} chars | {} - {} ({})",
+                        item.seg.id,
+                        top.score * 100.0,
+                        clean_len,
+                        top.title,
+                        top.artist,
+                        top.source
+                    );
+                }
                 emit_identified_event(
                     item.seg.id,
                     item.transcript,
@@ -716,228 +1433,202 @@ where
                     cands,
                     IdStatus::Matched,
                     &cfg_w,
+                    !defer_local_ollama,
+                    Some(def_tr.as_ref()),
                     cb_w.as_ref(),
                 );
-                let done = d_cnt.fetch_add(1, Ordering::Relaxed) + 1;
-                cb_w(IdentifyEvent::Progress {
-                    fraction: (0.45 * (done as f32 / total as f32)).clamp(0.05, 0.45),
-                    text: format!("Paso 1/2 · Fast-Pass resueltas {done}/{total}..."),
-                });
-            } else if let Ok(mut pending) = s2_list.lock() {
-                pending.push(HeavyJob {
-                    seg: item.seg,
-                    transcript: item.transcript,
-                    detected_lang: item.detected_lang,
-                    intro_text: None,
-                    prior_candidates: cands,
-                });
-            }
+                d_cnt.fetch_add(1, Ordering::Relaxed) + 1
+            } else {
+                eprintln!(
+                    "[utakiri][Stage 1] MISS Seg #{:02} | {:.0}% | {} chars -> Stage 2",
+                    item.seg.id,
+                    top_score * 100.0,
+                    clean_len
+                );
+                if let Ok(mut pending) = s2_list.lock() {
+                    pending.push(HeavyJob {
+                        seg: item.seg,
+                        transcript: item.transcript,
+                        detected_lang: item.detected_lang,
+                        intro_text: None,
+                        prior_candidates: cands,
+                        has_extra_windows: false,
+                    });
+                }
+                d_cnt.load(Ordering::Relaxed)
+            };
+            let web_n = web_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+            let wh_n = w_cnt.load(Ordering::Relaxed);
+            let frac = 0.02 + 0.43 * ((wh_n + web_n) as f32 / (2.0 * total as f32));
+            emit_monotonic_progress(
+                cb_w.as_ref(),
+                &m_fb,
+                frac,
+                format!("Paso 1/{total_steps} · Lectura rápida (listas {done}/{total})"),
+            );
         }));
     }
 
-    for (i, seg) in jobs.iter().enumerate() {
-        cb(IdentifyEvent::Progress {
-            fraction: (0.42 * ((i as f32 + 0.2) / total as f32)).clamp(0.02, 0.44),
-            text: format!(
-                "Paso 1/2 · Fast-Pass GPU {}/{total} [{}]...",
-                i + 1,
-                engine.backend_label
-            ),
-        });
-        let (p1_start, p1_dur) = probe_window_bounds(seg, cfg.lyric_probe_offset_secs, 8.0);
-        let win1 = read_pcm_16k_window(cache_path, p1_start, p1_dur).unwrap_or_default();
-        match engine.transcribe_window(&win1, cfg.language_hint) {
-            Ok(res) => {
-                if let Ok(mut q) = s1_queue.lock() {
-                    q.push_back(Stage1Job {
-                        seg: seg.clone(),
-                        transcript: res.text,
-                        detected_lang: res.detected_lang,
-                    });
+    emit_monotonic_progress(
+        cb.as_ref(),
+        &max_frac_bits,
+        0.02,
+        format!("Paso 1/{total_steps} · Lectura rápida (listas 0/{total})"),
+    );
+
+    let mut s1_wh_handles = Vec::with_capacity(whisper_engines.len());
+    for engine in whisper_engines {
+        let jq = Arc::clone(&s1_jobs_queue);
+        let sq = Arc::clone(&s1_queue);
+        let d_cnt = Arc::clone(&done_count);
+        let w_cnt = Arc::clone(&s1_whisper_done);
+        let web_cnt = Arc::clone(&s1_web_done);
+        let m_fb = Arc::clone(&max_frac_bits);
+        let cb_w = Arc::clone(&cb);
+        let cp = cache_path.to_path_buf();
+        let cfg_w = cfg.clone();
+        let cancel_w = cancel.clone();
+
+        s1_wh_handles.push(std::thread::spawn(move || {
+            let mut wh_state = engine.create_state().ok();
+            loop {
+                if is_cancelled(&cancel_w) {
+                    break;
                 }
+                let next_seg = jq.lock().ok().and_then(|mut l| l.pop_front());
+                let Some(seg) = next_seg else {
+                    break;
+                };
+                let (p1_start, p1_dur) =
+                    probe_window_bounds(&seg, cfg_w.lyric_probe_offset_secs, 8.0);
+                let win1 = read_pcm_16k_window(&cp, p1_start, p1_dur).unwrap_or_default();
+                let res = match wh_state.as_mut() {
+                    Some(st) => engine.transcribe_window_with_state(st, &win1, cfg_w.language_hint),
+                    None => Err("Whisper state unavailable".to_string()),
+                };
+                match res {
+                    Ok(res) => {
+                        if let Ok(mut q) = sq.lock() {
+                            q.push_back(Stage1Job {
+                                seg,
+                                transcript: res.text,
+                                detected_lang: res.detected_lang,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        cb_w(IdentifyEvent::SegmentIdentified {
+                            segment_id: seg.id,
+                            transcript: format!("[Error: {e}]"),
+                            detected_lang: String::new(),
+                            candidates: Vec::new(),
+                            status: IdStatus::Unidentified,
+                            translated_title: None,
+                            translated_artist: None,
+                        });
+                        d_cnt.fetch_add(1, Ordering::Relaxed);
+                        web_cnt.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let wh_after = w_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                let web_now = web_cnt.load(Ordering::Relaxed);
+                let done_now = d_cnt.load(Ordering::Relaxed);
+                let frac_after =
+                    0.02 + 0.43 * ((wh_after + web_now) as f32 / (2.0 * total as f32));
+                emit_monotonic_progress(
+                    cb_w.as_ref(),
+                    &m_fb,
+                    frac_after,
+                    format!("Paso 1/{total_steps} · Lectura rápida (listas {done_now}/{total})"),
+                );
             }
-            Err(e) => {
-                cb(IdentifyEvent::SegmentIdentified {
-                    segment_id: seg.id,
-                    transcript: format!("[Error: {e}]"),
-                    detected_lang: String::new(),
-                    candidates: Vec::new(),
-                    status: IdStatus::Unidentified,
-                    translated_title: None,
-                    translated_artist: None,
-                });
-                done_count.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+            drop(wh_state);
+            engine
+        }));
     }
 
+    let mut reused_engines = Vec::with_capacity(s1_wh_handles.len());
+    for h in s1_wh_handles {
+        if let Ok(eng) = h.join() {
+            reused_engines.push(eng);
+        }
+    }
     s1_producer_done.store(true, Ordering::Relaxed);
-    for h in s1_handles {
+    for h in s1_web_handles {
         let _ = h.join();
     }
 
-    // === FAST-PASS STAGE 2: Kim Vocal 2 (WebGPU Vulkan / CPU) + Live Web/SearXNG Rescue ===
+    // === FAST-PASS STAGE 2: CPU Prep (ffmpeg+STFT) -> Kim Vocal 2 -> Whisper -> Web ===
     let rescue_jobs = stage2_pending
         .lock()
         .map(|mut v| std::mem::take(&mut *v))
         .unwrap_or_default();
+    let passed_s1 = total.saturating_sub(rescue_jobs.len());
+    eprintln!(
+        "[utakiri][Stage 1] Finished in {:.1}s: {passed_s1}/{total} passed ({:.0}%), {} pending for Stage 2",
+        s1_start.elapsed().as_secs_f64(),
+        (passed_s1 as f64 / total.max(1) as f64) * 100.0,
+        rescue_jobs.len()
+    );
+    if stop_after_stage1 {
+        for job in rescue_jobs {
+            let status = if !job.prior_candidates.is_empty() {
+                IdStatus::LowConfidence
+            } else {
+                IdStatus::Unidentified
+            };
+            cb(IdentifyEvent::SegmentIdentified {
+                segment_id: job.seg.id,
+                transcript: job.transcript,
+                detected_lang: job.detected_lang,
+                candidates: job.prior_candidates,
+                status,
+                translated_title: None,
+                translated_artist: None,
+            });
+        }
+        eprintln!(
+            "[utakiri] Batch stopped after Stage 1 (--stage1-only) in {:.1}s",
+            batch_start.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
+    if is_cancelled(&cancel) {
+        eprintln!(
+            "[utakiri] Batch cancelled after Stage 1 in {:.1}s",
+            batch_start.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
     if rescue_jobs.is_empty() {
+        drop(reused_engines);
+        run_stage3_llm(Vec::new(), done_count, max_frac_bits);
+        eprintln!(
+            "[utakiri] Batch finished in {:.1}s (all resolved in Stage 1!)",
+            batch_start.elapsed().as_secs_f64()
+        );
         return Ok(());
     }
 
-    if use_kim {
-        kim_bundle = load_kim_vocal_session().ok();
-    }
-    let kim_label = kim_bundle.as_ref().map(|(_, lbl)| *lbl).unwrap_or("Chorus");
-    let r_total = rescue_jobs.len();
-
-    let s2_queue: Arc<Mutex<VecDeque<HeavyJob>>> = Arc::new(Mutex::new(VecDeque::new()));
-    let s2_producer_done = Arc::new(AtomicBool::new(false));
-    let stage3_pending: Arc<Mutex<Vec<HeavyJob>>> = Arc::new(Mutex::new(Vec::new()));
-    let s2_web_done = Arc::new(AtomicUsize::new(0));
-    let s2_workers = 3_usize.min(r_total.max(1));
-    let mut s2_handles = Vec::with_capacity(s2_workers);
-
-    for _ in 0..s2_workers {
-        let q = Arc::clone(&s2_queue);
-        let p_done = Arc::clone(&s2_producer_done);
-        let s3_pend = Arc::clone(&stage3_pending);
-        let d_cnt = Arc::clone(&done_count);
-        let w_cnt = Arc::clone(&s2_web_done);
-        let cfg_w = cfg.clone();
-        let cb_w = Arc::clone(&cb);
-        let cp = cache_path.to_path_buf();
-
-        s2_handles.push(std::thread::spawn(move || loop {
-            let next_item = q.lock().ok().and_then(|mut l| l.pop_front());
-            let Some(item) = next_item else {
-                if p_done.load(Ordering::Relaxed) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                continue;
-            };
-
-            let mut immediate_cfg = cfg_w.clone();
-            if defer_local_ollama {
-                immediate_cfg.use_ollama = false;
-                immediate_cfg.use_gemini = false;
-            }
-            let wav = (!defer_local_ollama)
-                .then(|| maybe_gemini_audio(&item.seg, &item.transcript, &cp, &cfg_w))
-                .flatten();
-
-            let (st, cands, full_tr) = resolve_and_emit_segment(
-                &item.seg,
-                item.transcript,
-                item.detected_lang.clone(),
-                item.intro_text.clone(),
-                wav.as_deref(),
-                item.prior_candidates,
-                &immediate_cfg,
-                cb_w.as_ref(),
-            );
-
-            let wd = w_cnt.fetch_add(1, Ordering::Relaxed) + 1;
-            if has_stage3_llm && defer_local_ollama && st != IdStatus::Matched {
-                if let Ok(mut sp) = s3_pend.lock() {
-                    sp.push(HeavyJob {
-                        seg: item.seg,
-                        transcript: full_tr,
-                        detected_lang: item.detected_lang,
-                        intro_text: item.intro_text,
-                        prior_candidates: cands,
-                    });
-                }
-                cb_w(IdentifyEvent::Progress {
-                    fraction: (0.48 + 0.36 * (wd as f32 / r_total as f32)).min(0.84),
-                    text: format!(
-                        "Paso 2/2 · Web/SearXNG ({wd}/{r_total}) · en espera de IA..."
-                    ),
-                });
-            } else {
-                let td = d_cnt.fetch_add(1, Ordering::Relaxed) + 1;
-                cb_w(IdentifyEvent::Progress {
-                    fraction: (0.48 + 0.36 * (wd as f32 / r_total as f32))
-                        .min(if defer_local_ollama { 0.84 } else { 1.0 }),
-                    text: format!("Paso 2/2 · Rescatadas {wd}/{r_total} ({td}/{total} total)..."),
-                });
-            }
-        }));
-    }
-
-    for (ri, mut job) in rescue_jobs.into_iter().enumerate() {
-        cb(IdentifyEvent::Progress {
-            fraction: (0.46 + 0.36 * ((ri as f32 + 0.2) / r_total as f32)).min(0.83),
-            text: format!(
-                "Paso 2/2 · Rescate {}/{r_total}: Kim Vocal 2 [{kim_label}] + Whisper...",
-                ri + 1
-            ),
-        });
-
-        let base_res = WhisperResult {
-            text: job.transcript.clone(),
-            detected_lang: job.detected_lang.clone(),
-        };
-
-        let mut best_res = if kim_bundle.is_some() {
-            let (p1_start, p1_dur) =
-                probe_window_bounds(&job.seg, cfg.lyric_probe_offset_secs, 8.0);
-            let kim_win1 = load_window(
-                media_path,
-                cache_path,
-                p1_start,
-                p1_dur,
-                kim_bundle.as_mut().map(|(s, _)| s),
-            );
-            match engine.transcribe_window(&kim_win1, cfg.language_hint) {
-                Ok(k_res)
-                    if clean_transcript(&k_res.text).chars().count()
-                        >= clean_transcript(&base_res.text).chars().count() =>
-                {
-                    k_res
-                }
-                _ => base_res,
-            }
-        } else {
-            base_res
-        };
-
-        let (p1_start, _) = probe_window_bounds(&job.seg, cfg.lyric_probe_offset_secs, 8.0);
-        best_res = enrich_with_chorus_windows(
-            &mut engine,
-            media_path,
-            cache_path,
-            &job.seg,
-            p1_start,
-            cfg.language_hint,
-            best_res,
-            kim_bundle.as_mut().map(|(s, _)| s),
-        );
-
-        job.transcript = best_res.text;
-        job.detected_lang = best_res.detected_lang;
-        job.intro_text =
-            maybe_transcribe_intro(&mut engine, cache_path, &job.seg, &job.transcript, cfg);
-        if let Ok(mut q) = s2_queue.lock() {
-            q.push_back(job);
-        }
-    }
-
-    s2_producer_done.store(true, Ordering::Relaxed);
-    for h in s2_handles {
-        let _ = h.join();
-    }
-
-    // Release Whisper + Kim Vocal 2 GPU VRAM before launching local Ollama / Gemini
-    drop(kim_bundle);
-    drop(engine);
-
-    let s3_jobs = stage3_pending
-        .lock()
-        .map(|mut v| std::mem::take(&mut *v))
-        .unwrap_or_default();
-    run_stage3_llm(s3_jobs, done_count);
+    let s2_cap = if has_stage3_llm && defer_local_ollama {
+        0.84
+    } else {
+        1.0
+    };
+    let s3_jobs = run_rescue_pipeline(
+        rescue_jobs,
+        reused_engines,
+        Arc::clone(&done_count),
+        Arc::clone(&max_frac_bits),
+        2,
+        0.46,
+        s2_cap,
+    );
+    run_stage3_llm(s3_jobs, done_count, max_frac_bits);
+    eprintln!(
+        "[utakiri] Batch finished in {:.1}s",
+        batch_start.elapsed().as_secs_f64()
+    );
 
     Ok(())
 }

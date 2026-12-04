@@ -1,7 +1,8 @@
 use crate::models::model_dir;
 use crate::types::{ModelId, SingingLanguageHint};
 use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, get_lang_str, vulkan,
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+    get_lang_str, vulkan,
 };
 
 /// Result of transcribing a 30-second audio window with Whisper (Vulkan GPU or CPU fallback).
@@ -15,16 +16,29 @@ pub struct WhisperResult {
 pub struct WhisperEngine {
     ctx: WhisperContext,
     pub backend_label: String,
+    cpu_threads: i32,
 }
 
 impl WhisperEngine {
+    #[cfg(test)]
     pub fn load(model: ModelId) -> Result<Self, String> {
-        let model_path = model_dir(model).join("model.bin");
+        Self::load_with_device_threads(model, None, 8)
+    }
 
-        // Find first real hardware Vulkan GPU (skip Mesa llvmpipe software rasterizer)
-        let hw_gpu = vulkan::list_devices()
+    pub fn load_with_device_threads(
+        model: ModelId,
+        preferred_gpu_id: Option<i32>,
+        cpu_threads: usize,
+    ) -> Result<Self, String> {
+        let model_path = model_dir(model).join("model.bin");
+        let threads = cpu_threads.clamp(1, 16) as i32;
+        let phys_gpus: Vec<_> = vulkan::list_devices()
             .into_iter()
-            .find(|d| !d.name.to_lowercase().contains("llvmpipe"));
+            .filter(|d| !d.name.to_lowercase().contains("llvmpipe"))
+            .collect();
+        let hw_gpu = preferred_gpu_id
+            .and_then(|id| phys_gpus.iter().find(|d| d.id == id).cloned())
+            .or_else(|| phys_gpus.into_iter().next());
 
         if let Some(gpu) = hw_gpu {
             let mut params = WhisperContextParameters::default();
@@ -33,6 +47,7 @@ impl WhisperEngine {
                 return Ok(Self {
                     ctx,
                     backend_label: format!("Vulkan ({})", gpu.name),
+                    cpu_threads: threads,
                 });
             }
         }
@@ -46,12 +61,21 @@ impl WhisperEngine {
         Ok(Self {
             ctx,
             backend_label: "CPU".to_string(),
+            cpu_threads: threads,
         })
     }
 
-    /// Transcribe up to ~30 seconds of 16 kHz mono audio into text + detected language code.
-    pub fn transcribe_window(
-        &mut self,
+    /// Allocate a reusable `WhisperState` (avoids ~450 MB Vulkan buffer alloc/dealloc per clip).
+    pub fn create_state(&self) -> Result<WhisperState, String> {
+        self.ctx
+            .create_state()
+            .map_err(|e| format!("Whisper state error: {e}"))
+    }
+
+    /// Transcribe up to ~30 seconds of 16 kHz mono audio using an existing reusable `WhisperState`.
+    pub fn transcribe_window_with_state(
+        &self,
+        state: &mut WhisperState,
         pcm_16k: &[f32],
         hint: SingingLanguageHint,
     ) -> Result<WhisperResult, String> {
@@ -62,17 +86,8 @@ impl WhisperEngine {
             });
         }
 
-        let mut state = self
-            .ctx
-            .create_state()
-            .map_err(|e| format!("Whisper state error: {e}"))?;
-
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get().min(8) as i32)
-            .unwrap_or(4);
-
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        params.set_n_threads(threads);
+        params.set_n_threads(self.cpu_threads);
         params.set_language(hint.whisper_code());
         params.set_translate(false);
         params.set_no_context(true);
@@ -116,6 +131,17 @@ impl WhisperEngine {
             text: text.trim().to_string(),
             detected_lang,
         })
+    }
+
+    /// Transcribe up to ~30 seconds of 16 kHz mono audio into text + detected language code.
+    #[cfg(test)]
+    pub fn transcribe_window(
+        &mut self,
+        pcm_16k: &[f32],
+        hint: SingingLanguageHint,
+    ) -> Result<WhisperResult, String> {
+        let mut state = self.create_state()?;
+        self.transcribe_window_with_state(&mut state, pcm_16k, hint)
     }
 }
 

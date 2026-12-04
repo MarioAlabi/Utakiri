@@ -3,13 +3,17 @@ use crate::secrets::{
     SecretKind, delete_secret, get_stored_secret, is_env_override, keyring_available, set_secret,
 };
 use crate::theme::{Palette, badge, card_frame};
-use crate::types::{DetectionConfig, ModelId, UiLang, WebSearchProvider};
+use crate::types::{
+    DetectionConfig, HardwareProbe, ModelId, PerformanceConfig, PerformanceProfile, UiLang,
+    WebSearchProvider, probe_hardware, resolve_concurrency,
+};
 use eframe::egui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
     #[default]
     Detection,
+    Performance,
     Homelab,
     Cloud,
 }
@@ -27,6 +31,7 @@ pub struct SettingsModalState {
     pub conn_testing: bool,
     pub ollama_models: Vec<String>,
     pub ollama_models_url: Option<String>,
+    pub hw_probe: Option<HardwareProbe>,
     loaded: bool,
 }
 
@@ -36,6 +41,7 @@ impl SettingsModalState {
         for (idx, kind) in SecretKind::ALL.iter().enumerate() {
             self.stored_flags[idx] = get_stored_secret(*kind).ok().flatten().is_some();
         }
+        self.hw_probe = Some(probe_hardware());
         self.loaded = true;
     }
 
@@ -54,13 +60,14 @@ pub enum SettingsModalAction {
     TestSearxng { url: String },
 }
 
-/// Draw the 3-tab Advanced Settings modal (`⚙ Ajustes / Settings`).
+/// Draw the 4-tab Advanced Settings modal (`⚙ Ajustes / Settings`).
 pub fn draw_settings_modal(
     ctx: &egui::Context,
     open: &mut bool,
     ui_lang: UiLang,
     s: &Strings,
     cfg: &mut DetectionConfig,
+    perf: &mut PerformanceConfig,
     state: &mut SettingsModalState,
 ) -> SettingsModalAction {
     state.ensure_loaded();
@@ -71,11 +78,12 @@ pub fn draw_settings_modal(
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(true)
-        .default_width(640.0)
+        .default_width(660.0)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 for (tab, label) in [
                     (SettingsTab::Detection, s.tab_detection),
+                    (SettingsTab::Performance, s.tab_performance),
                     (SettingsTab::Homelab, s.tab_homelab),
                     (SettingsTab::Cloud, s.tab_cloud),
                 ] {
@@ -86,10 +94,15 @@ pub fn draw_settings_modal(
             ui.add_space(4.0);
 
             egui::ScrollArea::vertical()
-                .max_height(460.0)
+                .max_height(470.0)
                 .show(ui, |ui| match state.active_tab {
                     SettingsTab::Detection => {
                         if draw_detection_tab(ui, s, cfg) {
+                            action = SettingsModalAction::Changed;
+                        }
+                    }
+                    SettingsTab::Performance => {
+                        if draw_performance_tab(ui, ui_lang, s, cfg, perf, state) {
                             action = SettingsModalAction::Changed;
                         }
                     }
@@ -490,4 +503,275 @@ fn draw_secret_editor(
             }
         }
     });
+}
+
+fn draw_performance_tab(
+    ui: &mut egui::Ui,
+    ui_lang: UiLang,
+    s: &Strings,
+    det_cfg: &DetectionConfig,
+    perf: &mut PerformanceConfig,
+    state: &mut SettingsModalState,
+) -> bool {
+    let mut changed = false;
+    let hw = state.hw_probe.get_or_insert_with(probe_hardware).clone();
+
+    // 1. Detected Hardware & Vulkan info
+    card_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(s.perf_hw_title).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(s.perf_refresh_hw).clicked() {
+                    state.hw_probe = Some(probe_hardware());
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        let ram_txt = match (hw.avail_ram_mb, hw.total_ram_mb) {
+            (Some(av), Some(tot)) => format!(
+                "{:.1} / {:.1} GB free",
+                av as f64 / 1024.0,
+                tot as f64 / 1024.0
+            ),
+            _ => "RAM info N/A".to_string(),
+        };
+        ui.horizontal_wrapped(|ui| {
+            badge(ui, &format!("CPU: {} threads", hw.cpu_threads), Palette::ACCENT_CYAN);
+            badge(ui, &format!("RAM: {ram_txt}"), Palette::ACCENT_INDIGO);
+        });
+
+        if hw.gpus.is_empty() {
+            ui.label(
+                egui::RichText::new("Vulkan: no physical GPU found (CPU fallback)")
+                    .small()
+                    .color(Palette::ACCENT_AMBER),
+            );
+        } else {
+            for gpu in &hw.gpus {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Vulkan #{}: {} · VRAM {:.1} / {:.1} GB free",
+                        gpu.id,
+                        gpu.name,
+                        gpu.free_vram_mb as f64 / 1024.0,
+                        gpu.total_vram_mb as f64 / 1024.0
+                    ))
+                    .small()
+                    .color(Palette::ACCENT_EMERALD),
+                );
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+
+    // 2. Profile & Concurrency sliders
+    card_frame().show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(s.perf_profile_label).strong());
+            let mut chosen = perf.profile;
+            egui::ComboBox::from_id_salt("perf_profile_combo")
+                .selected_text(perf.profile.label(ui_lang))
+                .show_ui(ui, |ui| {
+                    for prof in PerformanceProfile::ALL {
+                        ui.selectable_value(&mut chosen, prof, prof.label(ui_lang));
+                    }
+                });
+            if chosen != perf.profile {
+                perf.apply_profile(chosen, hw.cpu_threads);
+                changed = true;
+            }
+        });
+
+        ui.add_space(6.0);
+        let max_cpu = hw.cpu_threads.max(1);
+        egui::Grid::new("perf_sliders")
+            .num_columns(2)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                if !hw.gpus.is_empty() {
+                    ui.label(s.perf_vulkan_gpu);
+                    let cur_lbl = match perf.vulkan_device_id {
+                        None => s.perf_vulkan_auto.to_string(),
+                        Some(id) => hw
+                            .gpus
+                            .iter()
+                            .find(|g| g.id == id)
+                            .map(|g| format!("#{} {}", g.id, g.name))
+                            .unwrap_or_else(|| format!("#{id}")),
+                    };
+                    egui::ComboBox::from_id_salt("perf_gpu_combo")
+                        .selected_text(cur_lbl)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(
+                                    &mut perf.vulkan_device_id,
+                                    None,
+                                    s.perf_vulkan_auto,
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            for g in &hw.gpus {
+                                if ui
+                                    .selectable_value(
+                                        &mut perf.vulkan_device_id,
+                                        Some(g.id),
+                                        format!("#{} {}", g.id, g.name),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                    ui.end_row();
+                }
+
+                ui.label(s.perf_cpu_prep);
+                if ui
+                    .add(egui::Slider::new(&mut perf.cpu_prep_threads, 1..=max_cpu))
+                    .changed()
+                {
+                    perf.profile = PerformanceProfile::Custom;
+                    changed = true;
+                }
+                ui.end_row();
+
+                ui.label(s.perf_whisper_workers);
+                if ui
+                    .add(egui::Slider::new(&mut perf.whisper_workers, 1..=4))
+                    .changed()
+                {
+                    perf.profile = PerformanceProfile::Custom;
+                    changed = true;
+                }
+                ui.end_row();
+
+                ui.label(s.perf_kim_sessions);
+                let max_kim = if perf.kim_on_gpu { 2 } else { max_cpu.min(6) };
+                if ui
+                    .add(egui::Slider::new(&mut perf.kim_sessions, 1..=max_kim))
+                    .changed()
+                {
+                    perf.profile = PerformanceProfile::Custom;
+                    changed = true;
+                }
+                ui.end_row();
+
+                ui.label(s.perf_web_workers);
+                if ui
+                    .add(egui::Slider::new(&mut perf.web_workers, 1..=6))
+                    .changed()
+                {
+                    perf.profile = PerformanceProfile::Custom;
+                    changed = true;
+                }
+                ui.end_row();
+
+                ui.label(s.perf_export_workers);
+                if ui
+                    .add(egui::Slider::new(&mut perf.export_workers, 1..=max_cpu.min(8)))
+                    .changed()
+                {
+                    perf.profile = PerformanceProfile::Custom;
+                    changed = true;
+                }
+                ui.end_row();
+
+                ui.label(s.perf_reserve_vram);
+                if ui
+                    .add(egui::Slider::new(&mut perf.min_free_vram_gb, 0.5..=6.0).step_by(0.5))
+                    .changed()
+                {
+                    perf.profile = PerformanceProfile::Custom;
+                    changed = true;
+                }
+                ui.end_row();
+
+                ui.label(s.perf_reserve_ram);
+                if ui
+                    .add(egui::Slider::new(&mut perf.min_free_ram_gb, 1.0..=16.0).step_by(0.5))
+                    .changed()
+                {
+                    perf.profile = PerformanceProfile::Custom;
+                    changed = true;
+                }
+                ui.end_row();
+            });
+
+        ui.add_space(4.0);
+        if ui.checkbox(&mut perf.kim_on_gpu, s.perf_kim_gpu).changed() {
+            perf.profile = PerformanceProfile::Custom;
+            if perf.kim_on_gpu && perf.kim_sessions > 2 {
+                perf.kim_sessions = 2;
+            }
+            changed = true;
+        }
+        if ui
+            .checkbox(&mut perf.cache_audio_locally, s.perf_cache_audio)
+            .changed()
+        {
+            changed = true;
+        }
+    });
+
+    ui.add_space(6.0);
+
+    // 3. Live Safety Budget Preview
+    let plan = resolve_concurrency(perf, &hw, det_cfg.whisper_model, det_cfg.isolate_vocals);
+    card_frame().show(ui, |ui| {
+        let vram_col = if plan.clamped_by_vram {
+            Palette::ACCENT_AMBER
+        } else {
+            Palette::ACCENT_EMERALD
+        };
+        let ram_col = if plan.clamped_by_ram {
+            Palette::ACCENT_AMBER
+        } else {
+            Palette::ACCENT_EMERALD
+        };
+        let vram_budget_str = plan
+            .vram_budget_mb
+            .map(|b| format!("{:.1} GB", b as f64 / 1024.0))
+            .unwrap_or_else(|| "N/A".to_string());
+        let ram_budget_str = plan
+            .ram_budget_mb
+            .map(|b| format!("{:.1} GB", b as f64 / 1024.0))
+            .unwrap_or_else(|| "N/A".to_string());
+
+        ui.label(
+            egui::RichText::new(format!(
+                "VRAM est.: {:.1} GB / {vram_budget_str} · Whisper={} · Kim={} ({})",
+                plan.est_vram_mb as f64 / 1024.0,
+                plan.whisper_workers,
+                plan.kim_sessions,
+                if plan.kim_on_gpu { "GPU" } else { "CPU" }
+            ))
+            .small()
+            .color(vram_col),
+        );
+        ui.label(
+            egui::RichText::new(format!(
+                "RAM est.: {:.1} GB / {ram_budget_str} · CPU prep={} · Export={}",
+                plan.est_ram_mb as f64 / 1024.0,
+                plan.cpu_prep_threads,
+                plan.export_workers
+            ))
+            .small()
+            .color(ram_col),
+        );
+        if plan.clamped_by_vram || plan.clamped_by_ram {
+            let warn = if ui_lang == UiLang::Es {
+                "⚠ Límite de seguridad activo: algunos hilos se ajustarán automáticamente para evitar OOM."
+            } else {
+                "⚠ Safety guard active: worker counts will be auto-clamped to prevent OOM."
+            };
+            ui.label(egui::RichText::new(warn).small().color(Palette::ACCENT_AMBER));
+        }
+    });
+
+    changed
 }

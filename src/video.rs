@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const PREVIEW_W: usize = 480;
-pub const PREVIEW_H: usize = 270;
+pub const PREVIEW_W: usize = 960;
+pub const PREVIEW_H: usize = 540;
 const FRAME_BYTES: usize = PREVIEW_W * PREVIEW_H * 4;
 const STREAM_FPS: f64 = 24.0;
 
@@ -18,12 +18,41 @@ struct DecodedFrame {
     rgba: Vec<u8>,
 }
 
+/// Return source dimensions after applying clockwise `VideoRotation`.
+pub fn rotated_source_dims(
+    width: Option<u32>,
+    height: Option<u32>,
+    rot: VideoRotation,
+) -> (u32, u32) {
+    let w = width.unwrap_or(1920).max(2);
+    let h = height.unwrap_or(1080).max(2);
+    match rot {
+        VideoRotation::Deg90 | VideoRotation::Deg270 => (h, w),
+        VideoRotation::Deg0 | VideoRotation::Deg180 => (w, h),
+    }
+}
+
+/// Exact sub-rectangle inside a 16:9 preview `outer` rect occupied by the actual video pixels.
+pub fn letterbox_content_rect(outer: egui::Rect, src_w: u32, src_h: u32) -> egui::Rect {
+    let tex_aspect = PREVIEW_W as f32 / PREVIEW_H as f32;
+    let src_aspect = (src_w.max(1) as f32) / (src_h.max(1) as f32);
+    if src_aspect > tex_aspect {
+        let h = outer.width() / src_aspect;
+        let y = outer.center().y - 0.5 * h;
+        egui::Rect::from_min_size(egui::pos2(outer.left(), y), egui::vec2(outer.width(), h))
+    } else {
+        let w = outer.height() * src_aspect;
+        let x = outer.center().x - 0.5 * w;
+        egui::Rect::from_min_size(egui::pos2(x, outer.top()), egui::vec2(w, outer.height()))
+    }
+}
+
 /// Embedded lightweight video preview + variable-speed transport player backed by `ffmpeg` + `ffplay`.
 pub struct VideoPlayer {
     texture: Option<TextureHandle>,
     audio: AudioPreview,
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
-    pending_scrub: Arc<Mutex<Option<(PathBuf, f64, u64, VideoRotation)>>>,
+    pending_scrub: Arc<Mutex<Option<(PathBuf, f64, u64, VideoRotation, Option<(u32, u32, u32, u32)>)>>>,
     scrub_worker_started: bool,
 
     playback_stop: Arc<AtomicBool>,
@@ -33,6 +62,7 @@ pub struct VideoPlayer {
     pub is_playing: bool,
     pub speed: f32, // -4.0, -2.0, -1.0, 1.0, 2.0, 4.0
     pub rotation: VideoRotation,
+    pub preview_crop_pixels: Option<(u32, u32, u32, u32)>,
     pub playhead_secs: f64,
     play_anchor_secs: f64,
     play_anchor_time: Option<Instant>,
@@ -54,6 +84,7 @@ impl Default for VideoPlayer {
             is_playing: false,
             speed: 1.0,
             rotation: VideoRotation::Deg0,
+            preview_crop_pixels: None,
             playhead_secs: 0.0,
             play_anchor_secs: 0.0,
             play_anchor_time: None,
@@ -97,6 +128,24 @@ impl VideoPlayer {
             return;
         }
         self.rotation = rotation;
+        self.refresh_video_after_filter_change(path, has_video);
+    }
+
+    /// Update optional live preview crop `(w, h, x, y)` and refresh current frame.
+    pub fn set_preview_crop(
+        &mut self,
+        path: &Path,
+        has_video: bool,
+        crop_pixels: Option<(u32, u32, u32, u32)>,
+    ) {
+        if self.preview_crop_pixels == crop_pixels {
+            return;
+        }
+        self.preview_crop_pixels = crop_pixels;
+        self.refresh_video_after_filter_change(path, has_video);
+    }
+
+    fn refresh_video_after_filter_change(&mut self, path: &Path, has_video: bool) {
         if !has_video {
             return;
         }
@@ -212,7 +261,13 @@ impl VideoPlayer {
         self.ensure_scrub_worker();
         let epoch = self.gen_counter.load(Ordering::Relaxed);
         if let Ok(mut lock) = self.pending_scrub.lock() {
-            *lock = Some((path.to_path_buf(), secs.max(0.0), epoch, self.rotation));
+            *lock = Some((
+                path.to_path_buf(),
+                secs.max(0.0),
+                epoch,
+                self.rotation,
+                self.preview_crop_pixels,
+            ));
         }
     }
 
@@ -227,8 +282,8 @@ impl VideoPlayer {
 
         std::thread::spawn(move || loop {
             let job = pending.lock().ok().and_then(|mut l| l.take());
-            if let Some((path, secs, epoch, rot)) = job {
-                if let Some(rgba) = decode_single_frame(&path, secs, rot)
+            if let Some((path, secs, epoch, rot, crop)) = job {
+                if let Some(rgba) = decode_single_frame(&path, secs, rot, crop)
                     && epoch == gen_counter.load(Ordering::Relaxed)
                     && let Ok(mut out) = latest.lock()
                 {
@@ -246,14 +301,12 @@ impl VideoPlayer {
         let child_slot = Arc::clone(&self.playback_child);
         let gen_counter = Arc::clone(&self.gen_counter);
         let rot = self.rotation;
+        let crop = self.preview_crop_pixels;
 
         std::thread::spawn(move || {
-            let rot_prefix = rot
-                .ffmpeg_filter()
-                .map(|f| format!("{f},"))
-                .unwrap_or_default();
+            let filter_prefix = build_preview_prefix(rot, crop);
             let vf = format!(
-                "{rot_prefix}setpts=PTS/{speed:.3},fps={STREAM_FPS:.1},scale={PREVIEW_W}:{PREVIEW_H}:force_original_aspect_ratio=decrease,pad={PREVIEW_W}:{PREVIEW_H}:(ow-iw)/2:(oh-ih)/2:color=#0D0F16"
+                "{filter_prefix}setpts=PTS/{speed:.3},fps={STREAM_FPS:.1},scale={PREVIEW_W}:{PREVIEW_H}:force_original_aspect_ratio=decrease,pad={PREVIEW_W}:{PREVIEW_H}:(ow-iw)/2:(oh-ih)/2:color=#0D0F16"
             );
             let Ok(mut child) = bg_command("ffmpeg")
                 .args(["-v", "error", "-ss", &format!("{start_secs:.3}"), "-i"])
@@ -317,6 +370,7 @@ impl VideoPlayer {
         let latest = Arc::clone(&self.latest_frame);
         let gen_counter = Arc::clone(&self.gen_counter);
         let rot = self.rotation;
+        let crop = self.preview_crop_pixels;
 
         std::thread::spawn(move || {
             let started = Instant::now();
@@ -324,7 +378,7 @@ impl VideoPlayer {
                 && epoch == gen_counter.load(Ordering::Relaxed)
             {
                 let t = (start_secs + started.elapsed().as_secs_f64() * speed as f64).max(0.0);
-                if let Some(rgba) = decode_single_frame(&path, t, rot)
+                if let Some(rgba) = decode_single_frame(&path, t, rot, crop)
                     && epoch == gen_counter.load(Ordering::Relaxed)
                     && let Ok(mut out) = latest.lock()
                 {
@@ -345,13 +399,30 @@ impl Drop for VideoPlayer {
     }
 }
 
-fn decode_single_frame(path: &Path, secs: f64, rot: VideoRotation) -> Option<Vec<u8>> {
-    let rot_prefix = rot
-        .ffmpeg_filter()
-        .map(|f| format!("{f},"))
-        .unwrap_or_default();
+fn build_preview_prefix(rot: VideoRotation, crop: Option<(u32, u32, u32, u32)>) -> String {
+    let mut parts = Vec::new();
+    if let Some(r) = rot.ffmpeg_filter() {
+        parts.push(r.to_string());
+    }
+    if let Some((w, h, x, y)) = crop {
+        parts.push(format!("crop={w}:{h}:{x}:{y}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{},", parts.join(","))
+    }
+}
+
+fn decode_single_frame(
+    path: &Path,
+    secs: f64,
+    rot: VideoRotation,
+    crop: Option<(u32, u32, u32, u32)>,
+) -> Option<Vec<u8>> {
+    let filter_prefix = build_preview_prefix(rot, crop);
     let vf = format!(
-        "{rot_prefix}scale={PREVIEW_W}:{PREVIEW_H}:force_original_aspect_ratio=decrease,pad={PREVIEW_W}:{PREVIEW_H}:(ow-iw)/2:(oh-ih)/2:color=#0D0F16"
+        "{filter_prefix}scale={PREVIEW_W}:{PREVIEW_H}:force_original_aspect_ratio=decrease,pad={PREVIEW_W}:{PREVIEW_H}:(ow-iw)/2:(oh-ih)/2:color=#0D0F16"
     );
     let out = bg_command("ffmpeg")
         .args(["-v", "error", "-ss", &format!("{secs:.3}"), "-i"])

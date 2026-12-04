@@ -5,6 +5,8 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use strsim::normalized_levenshtein;
 
 /// Runtime options controlling multi-stage song identification & metadata translation.
@@ -180,72 +182,133 @@ pub fn identify_from_lyrics_with_options(
     } else {
         Vec::new()
     };
+    let already_strong_local = candidates.first().map(|c| c.score >= 0.85).unwrap_or(false);
 
-    if opts.use_online && match_basis.chars().count() >= 5 {
+    if opts.use_online && !already_strong_local && match_basis.chars().count() >= 5 {
         let use_word_windows = !is_cjk_dominant && !has_cjk_or_hangul(match_basis);
         let queries = build_multi_chunk_queries(match_multi, use_word_windows);
-        for query in &queries {
-            if let Ok(mut lrclib_hits) = query_lrclib(query, match_multi) {
-                candidates.append(&mut lrclib_hits);
-            }
-        }
-
-        // Also query Genius lyric search (catches J-Pop / K-Pop / anime / Vocaloid / Latin missing in LRCLIB)
-        let mut genius_votes: HashMap<(String, String), (usize, TrackCandidate)> = HashMap::new();
-        let mut seq = 0_usize;
-        for query in queries.iter().take(6) {
-            if let Ok(hits) = query_genius_lyrics(query) {
-                for mut hit in hits {
-                    if is_cjk_dominant
-                        && !has_cjk_or_hangul(&hit.title)
-                        && !has_cjk_or_hangul(&hit.artist)
-                    {
-                        hit.score *= 0.40;
-                    }
-                    let key = (hit.title.to_lowercase(), hit.artist.to_lowercase());
-                    genius_votes
-                        .entry(key)
-                        .and_modify(|(_, existing)| {
-                            existing.score = (existing.score + 0.08).min(0.78);
-                        })
-                        .or_insert_with(|| {
-                            seq += 1;
-                            (seq, hit)
-                        });
+        let found_strong_lrc = AtomicBool::new(false);
+        if !queries.is_empty() {
+            let lrclib_workers = queries.len().clamp(1, 4);
+            let cursor = AtomicUsize::new(0);
+            let lrc_results: Mutex<Vec<(usize, Vec<TrackCandidate>)>> = Mutex::new(Vec::new());
+            std::thread::scope(|s| {
+                for _ in 0..lrclib_workers {
+                    s.spawn(|| loop {
+                        if found_strong_lrc.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let qi = cursor.fetch_add(1, Ordering::Relaxed);
+                        if qi >= queries.len() {
+                            break;
+                        }
+                        if let Ok(hits) = query_lrclib(&queries[qi], match_multi) {
+                            if hits.iter().any(|c| c.score >= 0.85) {
+                                found_strong_lrc.store(true, Ordering::Relaxed);
+                            }
+                            if let Ok(mut guard) = lrc_results.lock() {
+                                guard.push((qi, hits));
+                            }
+                        }
+                    });
+                }
+            });
+            if let Ok(mut guard) = lrc_results.into_inner() {
+                guard.sort_by_key(|(qi, _)| *qi);
+                for (_, mut hits) in guard {
+                    candidates.append(&mut hits);
                 }
             }
         }
 
-        let mut ranked_genius: Vec<(usize, TrackCandidate)> = genius_votes.into_values().collect();
-        ranked_genius.sort_by(|a, b| b.1.score.total_cmp(&a.1.score).then_with(|| a.0.cmp(&b.0)));
-        let mut genius_list: Vec<TrackCandidate> = ranked_genius.into_iter().map(|(_, c)| c).collect();
+        // Also query Genius lyric search (catches J-Pop / K-Pop / anime / Vocaloid / Latin missing in LRCLIB)
+        if !found_strong_lrc.load(Ordering::Relaxed) {
+            let g_queries: Vec<&String> = queries.iter().take(6).collect();
+            let mut genius_votes: HashMap<(String, String), (usize, TrackCandidate)> =
+                HashMap::new();
+            let mut seq = 0_usize;
+            if !g_queries.is_empty() {
+                let g_workers = g_queries.len().clamp(1, 4);
+                let g_cursor = AtomicUsize::new(0);
+                let g_results: Mutex<Vec<(usize, Vec<TrackCandidate>)>> = Mutex::new(Vec::new());
+                std::thread::scope(|s| {
+                    for _ in 0..g_workers {
+                        s.spawn(|| loop {
+                            let qi = g_cursor.fetch_add(1, Ordering::Relaxed);
+                            if qi >= g_queries.len() {
+                                break;
+                            }
+                            if let Ok(hits) = query_genius_lyrics(g_queries[qi])
+                                && let Ok(mut guard) = g_results.lock()
+                            {
+                                guard.push((qi, hits));
+                            }
+                        });
+                    }
+                });
+                if let Ok(mut guard) = g_results.into_inner() {
+                    guard.sort_by_key(|(qi, _)| *qi);
+                    for (_, hits) in guard {
+                        for mut hit in hits {
+                            if is_cjk_dominant
+                                && !has_cjk_or_hangul(&hit.title)
+                                && !has_cjk_or_hangul(&hit.artist)
+                            {
+                                hit.score *= 0.40;
+                            }
+                            let key = (hit.title.to_lowercase(), hit.artist.to_lowercase());
+                            genius_votes
+                                .entry(key)
+                                .and_modify(|(_, existing)| {
+                                    existing.score = (existing.score + 0.08).min(0.78);
+                                })
+                                .or_insert_with(|| {
+                                    seq += 1;
+                                    (seq, hit)
+                                });
+                        }
+                    }
+                }
+            }
 
-        // Cross-verify top Genius candidates against LRCLIB and cap EVERY unverified
-        // Genius candidate <= 0.49 BEFORE sorting so rank #9+ guesses cannot bypass rescue.
-        verify_and_cap_genius_candidates(&mut genius_list, match_multi);
+            let mut ranked_genius: Vec<(usize, TrackCandidate)> =
+                genius_votes.into_values().collect();
+            ranked_genius
+                .sort_by(|a, b| b.1.score.total_cmp(&a.1.score).then_with(|| a.0.cmp(&b.0)));
+            let mut genius_list: Vec<TrackCandidate> =
+                ranked_genius.into_iter().map(|(_, c)| c).collect();
 
-        if let Some(top_g) = genius_list.first_mut()
-            && let Ok(Some((official_title, official_artist, album))) =
-                query_itunes_normalize(&top_g.title, &top_g.artist, detected_lang, is_cjk_dominant)
-        {
-            if !needs_title_translation(&official_title) || needs_title_translation(&top_g.title) {
-                top_g.title = official_title;
+            // Cross-verify top Genius candidates against LRCLIB and cap EVERY unverified
+            // Genius candidate <= 0.49 BEFORE sorting so rank #9+ guesses cannot bypass rescue.
+            verify_and_cap_genius_candidates(&mut genius_list, match_multi);
+
+            if let Some(top_g) = genius_list.first_mut()
+                && let Ok(Some((official_title, official_artist, album))) =
+                    query_itunes_normalize(&top_g.title, &top_g.artist, detected_lang, is_cjk_dominant)
+            {
+                if !needs_title_translation(&official_title)
+                    || needs_title_translation(&top_g.title)
+                {
+                    top_g.title = official_title;
+                }
+                if !needs_title_translation(&official_artist)
+                    || needs_title_translation(&top_g.artist)
+                {
+                    top_g.artist = official_artist;
+                }
+                if album.is_some() {
+                    top_g.album = album;
+                }
+                if !top_g.source.contains("iTunes") {
+                    top_g.source = format!("{} + iTunes", top_g.source);
+                }
+                if top_g.source.contains("LRCLIB") {
+                    top_g.score = (top_g.score + 0.04).min(0.98);
+                }
             }
-            if !needs_title_translation(&official_artist) || needs_title_translation(&top_g.artist) {
-                top_g.artist = official_artist;
-            }
-            if album.is_some() {
-                top_g.album = album;
-            }
-            if !top_g.source.contains("iTunes") {
-                top_g.source = format!("{} + iTunes", top_g.source);
-            }
-            if top_g.source.contains("LRCLIB") {
-                top_g.score = (top_g.score + 0.04).min(0.98);
-            }
+
+            candidates.extend(genius_list);
         }
-
-        candidates.extend(genius_list);
     }
 
     let mut dedup = deduplicate_candidates(candidates);
@@ -394,26 +457,53 @@ fn min_genius_lrc_similarity(match_basis: &str) -> f32 {
 /// before sorting, preventing rank `#9+` speculative Genius hits from blocking rescue.
 fn verify_and_cap_genius_candidates(genius_list: &mut Vec<TrackCandidate>, match_basis: &str) {
     let min_sim = min_genius_lrc_similarity(match_basis);
-    for (idx, cand) in genius_list.iter_mut().enumerate() {
-        if idx >= 8 {
-            cand.score = cand.score.min(0.49);
-            continue;
-        }
-        match verify_candidate_with_lrclib(&cand.title, &cand.artist, match_basis) {
-            Ok(Some((lrc_sim, matched_artist))) if lrc_sim >= min_sim => {
-                cand.score = (0.58 + lrc_sim * 0.39).min(0.97);
-                cand.source = "Genius + LRCLIB".to_string();
-                if let Some(art) = matched_artist
-                    && !art.is_empty()
-                {
-                    cand.artist = art;
+    for cand in genius_list.iter_mut().skip(8) {
+        cand.score = cand.score.min(0.49);
+    }
+    let n_check = genius_list.len().min(8);
+    if n_check > 0 {
+        let cursor = AtomicUsize::new(0);
+        let results: Mutex<Vec<(usize, Result<Option<(f32, Option<String>)>, String>)>> =
+            Mutex::new(Vec::with_capacity(n_check));
+        let workers = n_check.clamp(1, 4);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n_check {
+                        break;
+                    }
+                    let res = verify_candidate_with_lrclib(
+                        &genius_list[idx].title,
+                        &genius_list[idx].artist,
+                        match_basis,
+                    );
+                    if let Ok(mut guard) = results.lock() {
+                        guard.push((idx, res));
+                    }
+                });
+            }
+        });
+        if let Ok(guard) = results.into_inner() {
+            for (idx, res) in guard {
+                let cand = &mut genius_list[idx];
+                match res {
+                    Ok(Some((lrc_sim, matched_artist))) if lrc_sim >= min_sim => {
+                        cand.score = (0.58 + lrc_sim * 0.39).min(0.97);
+                        cand.source = "Genius + LRCLIB".to_string();
+                        if let Some(art) = matched_artist
+                            && !art.is_empty()
+                        {
+                            cand.artist = art;
+                        }
+                    }
+                    Ok(Some(_)) if match_basis.chars().count() >= 18 => {
+                        cand.score = (cand.score * 0.55).min(0.42);
+                    }
+                    _ => {
+                        cand.score = cand.score.min(0.49);
+                    }
                 }
-            }
-            Ok(Some(_)) if match_basis.chars().count() >= 18 => {
-                cand.score = (cand.score * 0.55).min(0.42);
-            }
-            _ => {
-                cand.score = cand.score.min(0.49);
             }
         }
     }
@@ -562,7 +652,7 @@ fn match_local_repertoire(cleaned_lyrics: &str) -> Vec<TrackCandidate> {
 
 /// Build search queries across multiple `\n`-separated windows in round-robin order,
 /// prioritizing the middle chorus window (`lines[1]` from `45%` duration) before opening chatter (`lines[0]`).
-fn build_multi_chunk_queries(cleaned_with_lines: &str, use_word_windows: bool) -> Vec<String> {
+pub(crate) fn build_multi_chunk_queries(cleaned_with_lines: &str, use_word_windows: bool) -> Vec<String> {
     let lines: Vec<&str> = cleaned_with_lines
         .lines()
         .map(str::trim)
@@ -886,13 +976,26 @@ fn strip_all_parens(s: &str) -> String {
 }
 
 fn http_agent(timeout_secs: u64) -> ureq::Agent {
+    static AGENTS: OnceLock<Mutex<HashMap<u64, ureq::Agent>>> = OnceLock::new();
+    let pool = AGENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = pool.lock() {
+        return guard
+            .entry(timeout_secs)
+            .or_insert_with(|| {
+                ureq::Agent::config_builder()
+                    .timeout_global(Some(std::time::Duration::from_secs(timeout_secs)))
+                    .build()
+                    .into()
+            })
+            .clone();
+    }
     ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(timeout_secs)))
         .build()
         .into()
 }
 
-fn query_lrclib(query: &str, full_transcript: &str) -> Result<Vec<TrackCandidate>, String> {
+pub(crate) fn query_lrclib(query: &str, full_transcript: &str) -> Result<Vec<TrackCandidate>, String> {
     let encoded = url_encode(query);
     let url = format!("https://lrclib.net/api/search?q={encoded}");
     let body = http_agent(10)
@@ -1814,6 +1917,7 @@ fn search_web_rescue(
             }
         }
 
+        let mut batch: Vec<(String, String, bool, &WebSearchHit)> = Vec::new();
         for h in hits.iter().take(10) {
             let (title, hint_artist) = clean_web_result_to_song(&h.title)
                 .unwrap_or_else(|| (h.title.trim().to_string(), String::new()));
@@ -1828,34 +1932,71 @@ fn search_web_rescue(
             if !title_seen {
                 seen_titles.push(title.clone());
             }
+            batch.push((title, hint_artist, title_seen, h));
+        }
 
-            let verified = verify_candidate_across_sources(
-                &title,
-                &hint_artist,
-                match_basis,
-                is_cjk_dominant,
-                Some(h),
-                provider_source_label(provider),
-            );
-            let has_match = verified.iter().any(|c| c.score >= 0.55);
-            out.extend(verified);
-
-            if !has_match && !title_seen && out.len() < 4 && clean_web_result_to_song(&h.title).is_some() {
-                out.push(TrackCandidate {
-                    title,
-                    artist: hint_artist,
-                    album: None,
-                    score: 0.44,
-                    source: format!("{} (Web)", provider_source_label(provider)),
-                    snippet: if h.snippet.is_empty() {
-                        match_basis.chars().take(120).collect()
-                    } else {
-                        h.snippet.chars().take(120).collect()
-                    },
-                });
-            }
-            if has_match {
-                return (out, raw_hits);
+        if !batch.is_empty() {
+            let workers = batch.len().clamp(1, 4);
+            let cursor = AtomicUsize::new(0);
+            let found_match = AtomicBool::new(false);
+            let results: Mutex<Vec<(usize, Vec<TrackCandidate>)>> =
+                Mutex::new(Vec::with_capacity(batch.len()));
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| loop {
+                        if found_match.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                        if idx >= batch.len() {
+                            break;
+                        }
+                        let (ref title, ref hint_artist, _, h) = batch[idx];
+                        let verified = verify_candidate_across_sources(
+                            title,
+                            hint_artist,
+                            match_basis,
+                            is_cjk_dominant,
+                            Some(h),
+                            provider_source_label(provider),
+                        );
+                        if verified.iter().any(|c| c.score >= 0.55) {
+                            found_match.store(true, Ordering::Relaxed);
+                        }
+                        if let Ok(mut guard) = results.lock() {
+                            guard.push((idx, verified));
+                        }
+                    });
+                }
+            });
+            if let Ok(mut guard) = results.into_inner() {
+                guard.sort_by_key(|(idx, _)| *idx);
+                for (idx, verified) in guard {
+                    let has_match = verified.iter().any(|c| c.score >= 0.55);
+                    out.extend(verified);
+                    let (ref title, ref hint_artist, title_seen, h) = batch[idx];
+                    if !has_match
+                        && !title_seen
+                        && out.len() < 4
+                        && clean_web_result_to_song(&h.title).is_some()
+                    {
+                        out.push(TrackCandidate {
+                            title: title.clone(),
+                            artist: hint_artist.clone(),
+                            album: None,
+                            score: 0.44,
+                            source: format!("{} (Web)", provider_source_label(provider)),
+                            snippet: if h.snippet.is_empty() {
+                                match_basis.chars().take(120).collect()
+                            } else {
+                                h.snippet.chars().take(120).collect()
+                            },
+                        });
+                    }
+                    if has_match {
+                        return (out, raw_hits);
+                    }
+                }
             }
         }
     }
