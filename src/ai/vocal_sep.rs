@@ -1,4 +1,4 @@
-use crate::ai::load_onnx_session_with_gpu;
+use crate::ai::load_onnx_session_with_gpu_device;
 use crate::models::model_dir;
 use crate::types::ModelId;
 use ndarray::Array4;
@@ -14,8 +14,16 @@ pub fn load_kim_vocal_session() -> Result<(Session, &'static str), String> {
 }
 
 pub fn load_kim_vocal_session_with_mode(use_gpu: bool) -> Result<(Session, &'static str), String> {
+    load_kim_vocal_session_with_device(use_gpu, None)
+}
+
+/// Open a Kim Vocal 2 ONNX session targeting a specific Vulkan GPU index when `use_gpu` is true.
+pub fn load_kim_vocal_session_with_device(
+    use_gpu: bool,
+    preferred_gpu_id: Option<i32>,
+) -> Result<(Session, &'static str), String> {
     let model_path = model_dir(ModelId::KimVocal2).join("Kim_Vocal_2.onnx");
-    load_onnx_session_with_gpu(&model_path, use_gpu)
+    load_onnx_session_with_gpu_device(&model_path, use_gpu, preferred_gpu_id)
 }
 
 /// Inspect Kim Vocal 2 ONNX tensor `(dim_f, dim_t)` dimensions.

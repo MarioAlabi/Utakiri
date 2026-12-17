@@ -889,8 +889,11 @@ where
                     .arg(&list_path)
                     .args(["-i"])
                     .arg(&ffmeta_path)
-                    .args(["-map", "0", "-map_metadata", "1", "-c", "copy"])
-                    .arg(&joined_tmp);
+                    .args(["-map", "0", "-map_metadata", "1", "-c", "copy"]);
+                if ext == "mp4" {
+                    cmd.args(["-video_track_timescale", "90000"]);
+                }
+                cmd.arg(&joined_tmp);
                 run_ffmpeg(cmd, &joined_tmp)?;
 
                 let total_dur: f64 = selected.iter().map(|s| s.duration_secs()).sum();
@@ -918,6 +921,9 @@ where
                     .arg(&ffmeta_path)
                     .args(["-map", "0", "-map_metadata", "1", "-c", "copy"]);
                 if ext == "mp4" {
+                    if media.has_video {
+                        cmd.args(["-video_track_timescale", "90000"]);
+                    }
                     cmd.args(["-movflags", "+faststart"]);
                 }
                 cmd.arg(&out_file);
@@ -1056,6 +1062,11 @@ fn append_video_clip_args(
         }
         if let Some(fps) = cfg.target_fps.fps_value() {
             cmd.args(["-r", &fps.to_string(), "-fps_mode", "cfr"]);
+        } else {
+            // Preserve VFR timestamps cleanly on a standard 90 kHz timebase so huge
+            // fractional avg_frame_rate numerators from phone/screen recordings never
+            // overflow the MP4 32-bit stts/ctts delta limit.
+            cmd.args(["-fps_mode", "vfr", "-enc_time_base:v", "1:90000"]);
         }
         if cfg.normalize_audio {
             cmd.args(["-af", "loudnorm=I=-14:TP=-1.5:LRA=11"]);
@@ -1084,7 +1095,7 @@ fn append_video_clip_args(
             "48000",
         ]);
         if is_mp4 {
-            cmd.args(["-movflags", "+faststart"]);
+            cmd.args(["-video_track_timescale", "90000", "-movflags", "+faststart"]);
         }
     } else {
         let ab = format!("{}k", cfg.audio_bitrate_kbps.clamp(96, 320));
@@ -1142,6 +1153,8 @@ fn export_video_two_pass(
         }
         if let Some(fps) = cfg.target_fps.fps_value() {
             cmd.args(["-r", &fps.to_string(), "-fps_mode", "cfr"]);
+        } else {
+            cmd.args(["-fps_mode", "vfr", "-enc_time_base:v", "1:90000"]);
         }
         if let Some(th) = ff_threads {
             cmd.args(["-threads", &th.to_string()]);
@@ -1166,7 +1179,7 @@ fn export_video_two_pass(
         .arg(&pass_log);
 
         if pass == 1 {
-            cmd.args(["-an", "-f", "mp4", null_sink]);
+            cmd.args(["-an", "-video_track_timescale", "90000", "-f", "mp4", null_sink]);
             run_ffmpeg(cmd, out_file)?;
         } else {
             if cfg.normalize_audio {
@@ -1179,6 +1192,8 @@ fn export_video_two_pass(
                 &ak,
                 "-ar",
                 "48000",
+                "-video_track_timescale",
+                "90000",
                 "-movflags",
                 "+faststart",
             ]);
@@ -1359,5 +1374,48 @@ mod tests {
             cut,
             "00:00 Yoru ni Kakeru - Cover de Suisei\n03:20 Hype Boy - Cover de Suisei"
         );
+    }
+
+    #[test]
+    fn video_clip_args_set_safe_mp4_timescale_for_vfr_and_cfr() {
+        use crate::types::{TargetFps, VideoRotation};
+
+        let media = MediaInfo {
+            path: PathBuf::from("test.mp4"),
+            file_name: "test.mp4".into(),
+            duration_secs: 60.0,
+            has_video: true,
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+            width: Some(576),
+            height: Some(1280),
+        };
+
+        let mut cfg = ExportConfig::default();
+        cfg.fast_stream_copy = false;
+        cfg.video_rotation = VideoRotation::Deg270;
+        cfg.target_fps = TargetFps::Original;
+
+        let mut cmd_vfr = Command::new("ffmpeg");
+        append_video_clip_args(&mut cmd_vfr, &media, &cfg, true, None);
+        let args_vfr: Vec<String> = cmd_vfr
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args_vfr.windows(2).any(|w| w == ["-fps_mode", "vfr"]));
+        assert!(args_vfr.windows(2).any(|w| w == ["-enc_time_base:v", "1:90000"]));
+        assert!(args_vfr.windows(2).any(|w| w == ["-video_track_timescale", "90000"]));
+
+        cfg.target_fps = TargetFps::Fps30;
+        let mut cmd_cfr = Command::new("ffmpeg");
+        append_video_clip_args(&mut cmd_cfr, &media, &cfg, true, None);
+        let args_cfr: Vec<String> = cmd_cfr
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args_cfr.windows(2).any(|w| w == ["-r", "30"]));
+        assert!(args_cfr.windows(2).any(|w| w == ["-fps_mode", "cfr"]));
+        assert!(args_cfr.windows(2).any(|w| w == ["-video_track_timescale", "90000"]));
+        assert!(!args_cfr.iter().any(|a| a == "-enc_time_base:v"));
     }
 }

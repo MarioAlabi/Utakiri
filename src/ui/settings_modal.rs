@@ -55,12 +55,14 @@ impl SettingsModalState {
 pub enum SettingsModalAction {
     None,
     Changed,
+    ApplyRestartEngine,
     TestOllama { url: String, model: String },
     DetectOllamaModels { url: String },
     TestSearxng { url: String },
 }
 
 /// Draw the 4-tab Advanced Settings modal (`⚙ Ajustes / Settings`).
+#[allow(clippy::too_many_arguments)]
 pub fn draw_settings_modal(
     ctx: &egui::Context,
     open: &mut bool,
@@ -69,6 +71,7 @@ pub fn draw_settings_modal(
     cfg: &mut DetectionConfig,
     perf: &mut PerformanceConfig,
     state: &mut SettingsModalState,
+    active_identify_gpu: Option<Option<i32>>,
 ) -> SettingsModalAction {
     state.ensure_loaded();
     let mut action = SettingsModalAction::None;
@@ -102,8 +105,17 @@ pub fn draw_settings_modal(
                         }
                     }
                     SettingsTab::Performance => {
-                        if draw_performance_tab(ui, ui_lang, s, cfg, perf, state) {
-                            action = SettingsModalAction::Changed;
+                        let tab_action = draw_performance_tab(
+                            ui,
+                            ui_lang,
+                            s,
+                            cfg,
+                            perf,
+                            state,
+                            active_identify_gpu,
+                        );
+                        if !matches!(tab_action, SettingsModalAction::None) {
+                            action = tab_action;
                         }
                     }
                     SettingsTab::Homelab => {
@@ -512,8 +524,10 @@ fn draw_performance_tab(
     det_cfg: &DetectionConfig,
     perf: &mut PerformanceConfig,
     state: &mut SettingsModalState,
-) -> bool {
+    active_identify_gpu: Option<Option<i32>>,
+) -> SettingsModalAction {
     let mut changed = false;
+    let mut restart_engine = false;
     let hw = state.hw_probe.get_or_insert_with(probe_hardware).clone();
 
     // 1. Detected Hardware & Vulkan info
@@ -716,6 +730,41 @@ fn draw_performance_tab(
         {
             changed = true;
         }
+        if !hw.gpus.is_empty() {
+            ui.add_space(4.0);
+            match active_identify_gpu {
+                Some(running_gpu) => {
+                    let gpu_differs = running_gpu != perf.vulkan_device_id;
+                    if gpu_differs {
+                        ui.label(
+                            egui::RichText::new(s.perf_gpu_busy_note)
+                                .small()
+                                .color(Palette::ACCENT_AMBER),
+                        );
+                    }
+                    let btn = egui::Button::new(
+                        egui::RichText::new(s.perf_apply_restart_btn)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(if gpu_differs {
+                        Palette::ACCENT_AMBER
+                    } else {
+                        Palette::ACCENT_INDIGO
+                    });
+                    if ui.add(btn).clicked() {
+                        restart_engine = true;
+                    }
+                }
+                None => {
+                    ui.label(
+                        egui::RichText::new(s.perf_gpu_auto_note)
+                            .small()
+                            .color(Palette::ACCENT_EMERALD),
+                    );
+                }
+            }
+        }
     });
 
     ui.add_space(6.0);
@@ -773,5 +822,11 @@ fn draw_performance_tab(
         }
     });
 
-    changed
+    if restart_engine {
+        SettingsModalAction::ApplyRestartEngine
+    } else if changed {
+        SettingsModalAction::Changed
+    } else {
+        SettingsModalAction::None
+    }
 }

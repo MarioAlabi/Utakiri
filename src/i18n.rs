@@ -142,6 +142,9 @@ pub struct Strings {
     pub perf_vulkan_auto: &'static str,
     pub perf_refresh_hw: &'static str,
     pub perf_cache_audio: &'static str,
+    pub perf_gpu_auto_note: &'static str,
+    pub perf_gpu_busy_note: &'static str,
+    pub perf_apply_restart_btn: &'static str,
 }
 
 const ES: Strings = Strings {
@@ -285,6 +288,9 @@ const ES: Strings = Strings {
     perf_vulkan_auto: "Automático (1.ª GPU física)",
     perf_refresh_hw: "↻ Actualizar",
     perf_cache_audio: "Cachear pista de audio local (evita releer del NAS en Paso 2)",
+    perf_gpu_auto_note: "✓ Motor aislado por trabajo: cambiar de gráfica entre análisis funciona sin reiniciar la app.",
+    perf_gpu_busy_note: "⏳ Hay un análisis en curso con otra GPU. Pulsa Aplicar para reiniciar solo el motor con la gráfica elegida.",
+    perf_apply_restart_btn: "↻ Aplicar y reiniciar motor",
 };
 
 const EN: Strings = Strings {
@@ -428,6 +434,9 @@ const EN: Strings = Strings {
     perf_vulkan_auto: "Auto (1st physical GPU)",
     perf_refresh_hw: "↻ Refresh",
     perf_cache_audio: "Cache source audio track locally (avoids NAS reads in Stage 2)",
+    perf_gpu_auto_note: "✓ Isolated engine per job: switching GPUs between runs works without restarting the app.",
+    perf_gpu_busy_note: "⏳ An analysis is running on another GPU. Click Apply to restart only the engine on the selected GPU.",
+    perf_apply_restart_btn: "↻ Apply & restart engine",
 };
 
 pub fn strings(lang: UiLang) -> &'static Strings {

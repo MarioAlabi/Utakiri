@@ -17,6 +17,9 @@ use std::process::ExitCode;
 use ui::UtakiriApp;
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("--worker-identify") {
+        return ai::run_identify_worker_stdio();
+    }
     if let Some(code) = cli::maybe_run_cli() {
         return code;
     }

@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=Utakiri
 Comment=Local AI singing stream song splitter & identifier by Malabi
-Exec=utakiri
+Exec=env -u VK_DRIVER_FILES -u VK_ICD_FILENAMES -u CUDA_VISIBLE_DEVICES utakiri
 Icon=utakiri
 Terminal=false
 Type=Application

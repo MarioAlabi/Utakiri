@@ -9,7 +9,7 @@ use crate::ai::identifier::{
 };
 use crate::ai::segmenter::detect_song_segments_from_cache;
 use crate::ai::{
-    IdentifyEvent, apply_identification_result, identify_segments_batch_cancellable_with_perf,
+    IdentifyEvent, apply_identification_result, identify_segments_isolated,
 };
 use crate::i18n::strings;
 use crate::media::{
@@ -116,6 +116,8 @@ pub struct UtakiriApp {
 
     show_models_modal: bool,
     show_settings_modal: bool,
+    show_close_confirm: bool,
+    allow_close: bool,
     settings_modal: SettingsModalState,
     installed_cache: HashMap<ModelId, bool>,
     active_download: Option<ActiveDownload>,
@@ -124,6 +126,8 @@ pub struct UtakiriApp {
 
     is_busy: bool,
     can_stop_op: bool,
+    active_identify_gpu: Option<Option<i32>>,
+    pending_reidentify_indices: Option<Vec<usize>>,
     busy_fraction: f32,
     status_text: String,
 
@@ -158,6 +162,8 @@ impl UtakiriApp {
             copied_timer: None,
             show_models_modal: false,
             show_settings_modal: false,
+            show_close_confirm: false,
+            allow_close: false,
             settings_modal: SettingsModalState::default(),
             installed_cache: HashMap::new(),
             active_download: None,
@@ -165,6 +171,8 @@ impl UtakiriApp {
             op_cancel: Arc::new(AtomicBool::new(false)),
             is_busy: false,
             can_stop_op: false,
+            active_identify_gpu: None,
+            pending_reidentify_indices: None,
             busy_fraction: 0.0,
             status_text,
             tx,
@@ -344,12 +352,13 @@ impl UtakiriApp {
 
         let cfg = self.settings.detection.clone();
         let perf = self.settings.performance.clone();
+        self.active_identify_gpu = Some(perf.vulkan_device_id);
         let cancel = Arc::clone(&self.op_cancel);
         let tx = self.tx.clone();
 
         spawn_worker(tx, move |tx| {
             let tx_ev = tx.clone();
-            let res = identify_segments_batch_cancellable_with_perf(
+            let res = identify_segments_isolated(
                 &media.path,
                 &cache_path,
                 &jobs,
@@ -609,8 +618,17 @@ impl UtakiriApp {
                 WorkerMsg::IdentifyBatchDone => {
                     self.is_busy = false;
                     self.can_stop_op = false;
+                    self.active_identify_gpu = None;
                     self.busy_fraction = 0.0;
                     let was_cancelled = self.op_cancel.swap(false, Ordering::Relaxed);
+                    if let Some(restart_indices) = self
+                        .pending_reidentify_indices
+                        .take()
+                        .filter(|v| !v.is_empty())
+                    {
+                        self.run_identification(restart_indices);
+                        continue;
+                    }
                     for seg in &mut self.segments {
                         if seg.id_status == IdStatus::Identifying {
                             seg.id_status = if seg.candidates.is_empty() {
@@ -689,6 +707,19 @@ impl UtakiriApp {
                 }
                 WorkerMsg::Error(e) => {
                     self.is_busy = false;
+                    self.can_stop_op = false;
+                    self.active_identify_gpu = None;
+                    self.pending_reidentify_indices = None;
+                    self.op_cancel.store(false, Ordering::Relaxed);
+                    for seg in &mut self.segments {
+                        if seg.id_status == IdStatus::Identifying {
+                            seg.id_status = if seg.candidates.is_empty() {
+                                IdStatus::Unidentified
+                            } else {
+                                IdStatus::LowConfidence
+                            };
+                        }
+                    }
                     self.busy_fraction = 0.0;
                     self.status_text = format!("Error: {e}");
                 }
@@ -1502,6 +1533,11 @@ impl eframe::App for UtakiriApp {
         }
 
         self.poll_worker();
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.media.is_some()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.show_close_confirm = true;
+        }
         self.handle_dropped_files(ctx);
         self.handle_keyboard_transport(ctx);
 
@@ -2404,8 +2440,24 @@ impl eframe::App for UtakiriApp {
                 &mut self.settings.detection,
                 &mut self.settings.performance,
                 &mut self.settings_modal,
+                self.active_identify_gpu,
             ) {
                 SettingsModalAction::Changed => save_settings(&self.settings),
+                SettingsModalAction::ApplyRestartEngine => {
+                    save_settings(&self.settings);
+                    let pending: Vec<usize> = (0..self.segments.len())
+                        .filter(|&i| self.segments[i].id_status == IdStatus::Identifying)
+                        .collect();
+                    if self.is_busy && self.can_stop_op && !pending.is_empty() {
+                        self.pending_reidentify_indices = Some(pending);
+                        self.op_cancel.store(true, Ordering::Relaxed);
+                        self.status_text = if self.settings.ui_lang == UiLang::Es {
+                            "Reiniciando motor de IA con la nueva GPU...".to_string()
+                        } else {
+                            "Restarting AI engine with new GPU...".to_string()
+                        };
+                    }
+                }
                 SettingsModalAction::DetectOllamaModels { url } => {
                     save_settings(&self.settings);
                     let tx = self.tx.clone();
@@ -2452,6 +2504,46 @@ impl eframe::App for UtakiriApp {
                 }
                 ModelManagerAction::None => {}
             }
+        }
+
+        // Close Confirmation Modal
+        if self.show_close_confirm {
+            let (title, body, cancel_lbl, confirm_lbl) = match self.settings.ui_lang {
+                UiLang::Es => (
+                    "¿Cerrar Utakiri?",
+                    "Hay un proyecto cargado. ¿Estás seguro de que quieres salir?",
+                    "Cancelar",
+                    "Salir",
+                ),
+                UiLang::En => (
+                    "Close Utakiri?",
+                    "A project is currently loaded. Are you sure you want to exit?",
+                    "Cancel",
+                    "Exit",
+                ),
+            };
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    ui.label(body);
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(cancel_lbl).clicked() {
+                            self.show_close_confirm = false;
+                        }
+                        if ui
+                            .button(egui::RichText::new(confirm_lbl).color(Palette::ACCENT_CORAL))
+                            .clicked()
+                        {
+                            self.allow_close = true;
+                            self.show_close_confirm = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                });
         }
     }
 }

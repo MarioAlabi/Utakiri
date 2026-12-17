@@ -9,7 +9,7 @@ use crate::ai::identifier::{
     save_to_repertoire, translate_song_metadata,
 };
 use crate::ai::vocal_sep::{
-    compute_mdx_spectrograms, kim_model_dims, load_kim_vocal_session_with_mode,
+    compute_mdx_spectrograms, kim_model_dims, load_kim_vocal_session_with_device,
     run_kim_on_spectrograms,
 };
 use crate::ai::whisper::{WhisperEngine, WhisperResult};
@@ -24,13 +24,16 @@ use crate::types::{
 use ndarray::Array4;
 use ort::environment::Environment;
 #[cfg(not(target_os = "windows"))]
-use ort::ep::{ExecutionProvider, WebGPU};
+use ort::ep::{ArbitrarilyConfigurableExecutionProvider, ExecutionProvider, WebGPU};
 use ort::session::{Session, builder::GraphOptimizationLevel};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::path::Path;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::{ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 static ORT_ENV: OnceLock<Result<Arc<Environment>, String>> = OnceLock::new();
 
@@ -48,10 +51,14 @@ pub fn shared_ort_env() -> Result<Arc<Environment>, String> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn has_hardware_vulkan_gpu() -> bool {
-    whisper_rs::vulkan::list_devices()
+fn resolve_hardware_vulkan_gpu_id(preferred_gpu_id: Option<i32>) -> Option<i32> {
+    let phys_gpus: Vec<_> = whisper_rs::vulkan::list_devices()
         .into_iter()
-        .any(|d| !d.name.to_lowercase().contains("llvmpipe"))
+        .filter(|d| !d.name.to_lowercase().contains("llvmpipe"))
+        .collect();
+    preferred_gpu_id
+        .and_then(|id| phys_gpus.iter().find(|d| d.id == id).map(|d| d.id))
+        .or_else(|| phys_gpus.first().map(|d| d.id))
 }
 
 /// Create an optimized CPU ONNX Runtime session from an `.onnx` file.
@@ -64,6 +71,15 @@ pub fn load_onnx_session_with_gpu(
     path: &Path,
     prefer_gpu: bool,
 ) -> Result<(Session, &'static str), String> {
+    load_onnx_session_with_gpu_device(path, prefer_gpu, None)
+}
+
+/// Create an ONNX Runtime session targeting a specific Vulkan GPU index when `WebGPU` is enabled.
+pub fn load_onnx_session_with_gpu_device(
+    path: &Path,
+    prefer_gpu: bool,
+    preferred_gpu_id: Option<i32>,
+) -> Result<(Session, &'static str), String> {
     let env = shared_ort_env()?;
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().min(8))
@@ -72,28 +88,46 @@ pub fn load_onnx_session_with_gpu(
     #[cfg(not(target_os = "windows"))]
     if prefer_gpu
         && WebGPU::is_available().unwrap_or(false)
-        && has_hardware_vulkan_gpu()
+        && let Some(gpu_id) = resolve_hardware_vulkan_gpu_id(preferred_gpu_id)
     {
         #[cfg(target_os = "linux")]
         let ep = WebGPU::default()
             .with_dawn_backend_type(ort::ep::webgpu::DawnBackendType::Vulkan)
-            .build();
+            .with_arbitrary_config("adapterIndex", gpu_id)
+            .build()
+            .error_on_failure();
         #[cfg(not(target_os = "linux"))]
-        let ep = WebGPU::default().build();
+        let ep = WebGPU::default()
+            .with_arbitrary_config("adapterIndex", gpu_id)
+            .build()
+            .error_on_failure();
 
-        if let Ok(builder) = Session::builder(&env)
-            && let Ok(builder) = builder.with_execution_providers([ep])
-            && let Ok(mut builder) = builder.with_optimization_level(GraphOptimizationLevel::Level3)
-            && let Ok(sess) = builder.commit_from_file(path)
-        {
-            #[cfg(target_os = "linux")]
-            return Ok((sess, "WebGPU Vulkan"));
-            #[cfg(not(target_os = "linux"))]
-            return Ok((sess, "WebGPU GPU"));
+        let webgpu_res: ort::Result<Session> = (|| {
+            let mut builder = Session::builder(&env)?;
+            if std::env::var_os("UTAKIRI_ORT_VERBOSE").is_some() {
+                builder = builder.with_log_level(ort::logging::LogLevel::Verbose)?;
+            }
+            let mut builder = builder
+                .with_execution_providers([ep])?
+                .with_optimization_level(GraphOptimizationLevel::Level3)?;
+            builder.commit_from_file(path)
+        })();
+        match webgpu_res {
+            Ok(sess) => {
+                #[cfg(target_os = "linux")]
+                return Ok((sess, "WebGPU Vulkan"));
+                #[cfg(not(target_os = "linux"))]
+                return Ok((sess, "WebGPU GPU"));
+            }
+            Err(e) => {
+                eprintln!(
+                    "[utakiri] WebGPU Vulkan init failed for gpu_id={gpu_id} ({e}); falling back to CPU"
+                );
+            }
         }
     }
     #[cfg(target_os = "windows")]
-    let _ = prefer_gpu;
+    let _ = (prefer_gpu, preferred_gpu_id);
 
     let sess = Session::builder(&env)
         .map_err(|e| format!("ORT session builder error: {e}"))?
@@ -108,7 +142,7 @@ pub fn load_onnx_session_with_gpu(
 }
 
 /// Progress and per-segment updates emitted during batch song identification.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IdentifyEvent {
     Progress { fraction: f32, text: String },
     SegmentIdentified {
@@ -125,6 +159,24 @@ pub enum IdentifyEvent {
         title: String,
         artist: String,
     },
+}
+
+/// Request payload passed over stdin to `--worker-identify`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdentifyWorkerRequest {
+    pub media_path: PathBuf,
+    pub cache_path: PathBuf,
+    pub jobs: Vec<SongSegment>,
+    pub detection: DetectionConfig,
+    pub performance: PerformanceConfig,
+}
+
+/// Line-delimited JSON messages emitted over stdout by `--worker-identify`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum IdentifyWorkerMsg {
+    Event(IdentifyEvent),
+    Error(String),
+    Done,
 }
 
 /// Apply identification results to a `SongSegment`, persist canonical high-confidence matches
@@ -524,6 +576,239 @@ where
         Some(cancel),
         on_event,
     )
+}
+
+/// Run `identify_segments_batch_cancellable_with_perf` inside an isolated child process
+/// (`utakiri --worker-identify`) so Vulkan / WebGPU Dawn contexts are created fresh per job
+/// and 100% of VRAM and driver state are released on job completion.
+pub fn identify_segments_isolated<F>(
+    media_path: &Path,
+    cache_path: &Path,
+    jobs: &[SongSegment],
+    cfg: &DetectionConfig,
+    perf: &PerformanceConfig,
+    cancel: Arc<AtomicBool>,
+    on_event: F,
+) -> Result<(), String>
+where
+    F: Fn(IdentifyEvent) + Send + Sync + 'static,
+{
+    if jobs.is_empty() {
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Failed resolving Utakiri executable for worker: {e}"))?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("--worker-identify")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed launching AI identification worker: {e}"))?;
+
+    let req = IdentifyWorkerRequest {
+        media_path: media_path.to_path_buf(),
+        cache_path: cache_path.to_path_buf(),
+        jobs: jobs.to_vec(),
+        detection: cfg.clone(),
+        performance: perf.clone(),
+    };
+    let req_line = serde_json::to_string(&req)
+        .map_err(|e| format!("Failed serializing worker request: {e}"))?;
+
+    let mut child_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Worker stdin pipe unavailable".to_string())?;
+    if let Err(e) = writeln!(child_stdin, "{req_line}").and_then(|_| child_stdin.flush()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("Failed sending request to AI worker: {e}"));
+    }
+
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Worker stdout pipe unavailable".to_string())?;
+    let child_arc = Arc::new(Mutex::new(child));
+    let worker_done = Arc::new(AtomicBool::new(false));
+
+    let cancel_w = Arc::clone(&cancel);
+    let done_w = Arc::clone(&worker_done);
+    let child_w = Arc::clone(&child_arc);
+    let cancel_thread = std::thread::spawn(move || {
+        let mut stdin_opt = Some(child_stdin);
+        let mut cancel_started: Option<Instant> = None;
+        while !done_w.load(Ordering::Relaxed) {
+            if cancel_w.load(Ordering::Relaxed) {
+                if let Some(mut sin) = stdin_opt.take() {
+                    let _ = writeln!(sin, "CANCEL");
+                    let _ = sin.flush();
+                    drop(sin);
+                    cancel_started = Some(Instant::now());
+                } else if let Some(t0) = cancel_started
+                    && t0.elapsed() >= Duration::from_secs(6)
+                {
+                    if let Ok(mut ch) = child_w.lock() {
+                        let _ = ch.kill();
+                    }
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+
+    let mut saw_done = false;
+    let mut worker_err: Option<String> = None;
+    let reader = BufReader::new(child_stdout);
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<IdentifyWorkerMsg>(trimmed) {
+            Ok(IdentifyWorkerMsg::Event(ev)) => on_event(ev),
+            Ok(IdentifyWorkerMsg::Error(err)) => {
+                worker_err = Some(err);
+                break;
+            }
+            Ok(IdentifyWorkerMsg::Done) => {
+                saw_done = true;
+                break;
+            }
+            Err(e) => {
+                eprintln!("[utakiri] Ignoring malformed worker line: {e}");
+            }
+        }
+    }
+
+    worker_done.store(true, Ordering::Relaxed);
+    let _ = cancel_thread.join();
+
+    let status = child_arc
+        .lock()
+        .ok()
+        .and_then(|mut ch| ch.wait().ok());
+
+    if let Some(err) = worker_err {
+        return Err(err);
+    }
+    if saw_done || cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    match status {
+        Some(st) if st.success() => Ok(()),
+        Some(st) => Err(format!("AI worker exited unexpectedly ({st})")),
+        None => Err("AI worker terminated unexpectedly".to_string()),
+    }
+}
+
+/// Entrypoint for `utakiri --worker-identify`.
+pub fn run_identify_worker_stdio() -> ExitCode {
+    let stdin = std::io::stdin();
+    let mut lines = BufReader::new(stdin).lines();
+    let first_line = match lines.next() {
+        Some(Ok(l)) => l,
+        Some(Err(e)) => {
+            eprintln!("[utakiri-worker] Failed reading stdin: {e}");
+            return ExitCode::from(1);
+        }
+        None => {
+            eprintln!("[utakiri-worker] Empty stdin request");
+            return ExitCode::from(1);
+        }
+    };
+
+    let req: IdentifyWorkerRequest = match serde_json::from_str(&first_line) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("Invalid worker request JSON: {e}");
+            eprintln!("[utakiri-worker] {msg}");
+            emit_worker_msg(&IdentifyWorkerMsg::Error(msg));
+            return ExitCode::from(1);
+        }
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_rx = Arc::clone(&cancel);
+    std::thread::spawn(move || {
+        for line in lines {
+            match line {
+                Ok(txt) if txt.trim().eq_ignore_ascii_case("CANCEL") => {
+                    cancel_rx.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    cancel_rx.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+        cancel_rx.store(true, Ordering::Relaxed);
+    });
+
+    let out_lock = Arc::new(Mutex::new(BufWriter::new(std::io::stdout())));
+    let out_cb = Arc::clone(&out_lock);
+    let res = identify_segments_batch_cancellable_with_perf(
+        &req.media_path,
+        &req.cache_path,
+        &req.jobs,
+        &req.detection,
+        &req.performance,
+        cancel,
+        move |ev| {
+            if let Ok(mut w) = out_cb.lock()
+                && let Ok(json) = serde_json::to_string(&IdentifyWorkerMsg::Event(ev))
+            {
+                let _ = writeln!(w, "{json}");
+                let _ = w.flush();
+            }
+        },
+    );
+
+    let code = match res {
+        Ok(()) => {
+            if let Ok(mut w) = out_lock.lock()
+                && let Ok(json) = serde_json::to_string(&IdentifyWorkerMsg::Done)
+            {
+                let _ = writeln!(w, "{json}");
+                let _ = w.flush();
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            if let Ok(mut w) = out_lock.lock()
+                && let Ok(json) = serde_json::to_string(&IdentifyWorkerMsg::Error(err))
+            {
+                let _ = writeln!(w, "{json}");
+                let _ = w.flush();
+            }
+            ExitCode::from(1)
+        }
+    };
+    let _ = std::io::stderr().flush();
+    code
+}
+
+fn emit_worker_msg(msg: &IdentifyWorkerMsg) {
+    if let Ok(json) = serde_json::to_string(msg) {
+        println!("{json}");
+        let _ = std::io::stdout().flush();
+    }
 }
 
 /// Run only Stage 1 (raw 16 kHz Whisper + fast LRCLIB/Genius check) and return unresolved items without Kim Vocal 2 / LLM.
@@ -1255,13 +1540,22 @@ where
                 format!("Paso {step_num}/{total_steps} · Rescate (listas {done_now}/{total})"),
             );
             let target_kim = plan.kim_sessions.min(r_total).max(1);
+            let mut kim_backend = "CPU";
             for _ in 0..target_kim {
-                if let Ok((sess, _)) = load_kim_vocal_session_with_mode(plan.kim_on_gpu) {
+                if let Ok((sess, backend)) =
+                    load_kim_vocal_session_with_device(plan.kim_on_gpu, perf.vulkan_device_id)
+                {
+                    kim_backend = backend;
                     kim_sessions.push(sess);
                 } else {
                     break;
                 }
             }
+            eprintln!(
+                "[utakiri][Stage {step_num}] Kim Vocal 2 backend: {kim_backend} x{} (vulkan_device_id={:?})",
+                kim_sessions.len(),
+                perf.vulkan_device_id
+            );
         }
 
         let mid_frac = base_frac + (cap_frac - base_frac) * 0.75;
@@ -1813,5 +2107,128 @@ mod tests {
         assert_eq!(seg.id_status, IdStatus::LowConfidence);
         assert!((seg.id_confidence - 0.42).abs() < 1e-4);
         assert_eq!(seg.candidates.len(), 1);
+    }
+
+    #[test]
+    #[ignore]
+    fn gpu_isolation_device_selection() {
+        fn nvidia_used_mib() -> i64 {
+            let out = std::process::Command::new("nvidia-smi")
+                .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
+                .output()
+                .expect("nvidia-smi");
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or("0")
+                .trim()
+                .parse::<i64>()
+                .unwrap_or(0)
+        }
+
+        fn amd_used_mib() -> i64 {
+            let bytes = std::fs::read_to_string("/sys/class/drm/card1/device/mem_info_vram_used")
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(0);
+            bytes / (1024 * 1024)
+        }
+
+        let nv0 = nvidia_used_mib();
+        let amd0 = amd_used_mib();
+        println!("Baseline VRAM -> NVIDIA: {nv0} MiB | AMD: {amd0} MiB");
+
+        let engine = WhisperEngine::load_with_device_threads(
+            ModelId::WhisperLargeV3Turbo,
+            Some(1),
+            4,
+        )
+        .expect("load WhisperEngine on GPU #1");
+        let _state = engine.create_state().expect("create WhisperState");
+
+        let nv1 = nvidia_used_mib();
+        let amd1 = amd_used_mib();
+        println!(
+            "After Whisper ({}) -> NVIDIA: {nv1} MiB ({:+} MiB) | AMD: {amd1} MiB ({:+} MiB)",
+            engine.backend_label,
+            nv1 - nv0,
+            amd1 - amd0
+        );
+        assert!(
+            engine.backend_label.contains("NVIDIA"),
+            "Expected NVIDIA backend, got {}",
+            engine.backend_label
+        );
+        assert!(
+            nv1 - nv0 > 100,
+            "Expected Whisper to allocate >100 MiB on NVIDIA, delta was {} MiB",
+            nv1 - nv0
+        );
+
+        let (mut kim_sess, kim_backend) =
+            load_kim_vocal_session_with_device(true, Some(1)).expect("load Kim Vocal 2 on GPU #1");
+        assert_eq!(kim_backend, "WebGPU Vulkan");
+        let (dim_f, dim_t) = kim_model_dims(&kim_sess).expect("kim dims");
+        let dummy = Array4::<f32>::zeros((1, 4, dim_f, dim_t));
+        let tensor = ort::value::TensorRef::from_array_view(dummy.view()).expect("tensor");
+        let _outputs = kim_sess.run(ort::inputs![tensor]).expect("kim dummy run");
+
+        let nv2 = nvidia_used_mib();
+        let amd2 = amd_used_mib();
+        println!(
+            "After Kim Vocal 2 ({kim_backend}) -> NVIDIA: {nv2} MiB ({:+} MiB) | AMD: {amd2} MiB ({:+} MiB)",
+            nv2 - nv1,
+            amd2 - amd1
+        );
+        assert!(
+            nv2 - nv1 > 50,
+            "Expected Kim Vocal 2 to allocate >50 MiB on NVIDIA, delta was {} MiB",
+            nv2 - nv1
+        );
+    }
+
+    #[test]
+    fn worker_ipc_messages_roundtrip_json() {
+        let req = IdentifyWorkerRequest {
+            media_path: PathBuf::from("/tmp/test.mkv"),
+            cache_path: PathBuf::from("/tmp/audio_16k.f32"),
+            jobs: vec![SongSegment {
+                id: 7,
+                start_secs: 10.0,
+                end_secs: 70.0,
+                enabled: true,
+                title: String::new(),
+                artist: String::new(),
+                detected_lang: String::new(),
+                music_confidence: 0.9,
+                id_confidence: 0.0,
+                id_status: IdStatus::Unidentified,
+                transcript: String::new(),
+                candidates: Vec::new(),
+            }],
+            detection: DetectionConfig::default(),
+            performance: PerformanceConfig {
+                vulkan_device_id: Some(1),
+                ..PerformanceConfig::default()
+            },
+        };
+        let req_json = serde_json::to_string(&req).expect("serialize request");
+        let parsed_req: IdentifyWorkerRequest =
+            serde_json::from_str(&req_json).expect("deserialize request");
+        assert_eq!(parsed_req.jobs.len(), 1);
+        assert_eq!(parsed_req.performance.vulkan_device_id, Some(1));
+
+        let msg = IdentifyWorkerMsg::Event(IdentifyEvent::Progress {
+            fraction: 0.5,
+            text: "Paso 1/2".to_string(),
+        });
+        let msg_json = serde_json::to_string(&msg).expect("serialize msg");
+        let parsed_msg: IdentifyWorkerMsg =
+            serde_json::from_str(&msg_json).expect("deserialize msg");
+        assert!(matches!(
+            parsed_msg,
+            IdentifyWorkerMsg::Event(IdentifyEvent::Progress { .. })
+        ));
     }
 }
